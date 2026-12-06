@@ -133,9 +133,8 @@ class AsyncTCPGateway(BaseAsyncGateway, BaseTCPGateway):
             super().check_connection()
         except OSError as exc:
             _LOGGER.error(exc)
-            self._firmware_connection_lost()
-            self.tasks.transport.protocol.transport.close()
-            self.tasks.transport.protocol.conn_lost_callback()
+            self.notify_connection_lost()
+            self.tasks.transport.protocol.close(reconnect=True)
             return
 
         loop = asyncio.get_running_loop()

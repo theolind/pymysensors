@@ -3,10 +3,11 @@
 import asyncio
 from dataclasses import FrozenInstanceError
 import struct
-from unittest import IsolatedAsyncioTestCase, mock
+from unittest import mock
 
 from intelhex import IntelHex
 import pytest
+import pytest_asyncio
 
 from mysensors import BaseAsyncGateway, BaseSyncGateway
 from mysensors.gateway_mqtt import AsyncMQTTGateway
@@ -21,6 +22,8 @@ from mysensors.ota import (
     prepare_fw,
 )
 from mysensors.transport import AsyncTransport
+
+# pylint: disable=redefined-outer-name
 
 
 def words(*values):
@@ -132,516 +135,618 @@ def test_file_bounds_and_offsets(tmp_path):
         FirmwareImage.from_file(path, 42, 9)
 
 
-class TestNativeSession(IsolatedAsyncioTestCase):
-    """Test native sessions with real protocol parsing and transport writes."""
+IMAGE = FirmwareImage.from_bytes(bytes(range(129)), 42, 9)
+CURRENT_CONFIG = FirmwareConfig(42, 8, 8, 123, 0x0301)
+FINAL_CONFIG = FirmwareConfig(42, 9, IMAGE.blocks, IMAGE.crc, 0x0302)
+REBOOT = b"31;255;3;0;13;\n"
 
-    # pylint: disable=too-many-instance-attributes,too-many-public-methods
 
-    async def asyncSetUp(self):
-        """Create an unpresented target and a byte transport for the real protocol."""
-        self.events = []
-        self.progress = []
-        self.writes = []
-        self.gateway = BaseAsyncGateway(
-            None, protocol_version="2.3", event_callback=self.events.append
-        )
-        self.connection = mock.Mock()
-        self.connection.write.side_effect = self.writes.append
+@pytest.fixture
+def events():
+    """Record gateway event callbacks."""
+    return []
 
-        async def connect(transport):
-            """Reattach the serial protocol to a connected byte transport."""
-            transport.protocol.connection_made(self.connection)
 
-        self.transport = AsyncTransport(self.gateway, connect)
-        self.gateway.tasks.transport = self.transport
-        await self.gateway.start()
-        self.image = FirmwareImage.from_bytes(bytes(range(129)), 42, 9)
-        self.current = FirmwareConfig(42, 8, 8, 123, 0x0301)
-        self.final = FirmwareConfig(42, 9, self.image.blocks, self.image.crc, 0x0302)
-        self.task = None
+@pytest.fixture
+def progress():
+    """Record firmware progress callbacks."""
+    return []
 
-    async def asyncTearDown(self):
-        """Clear unfinished installs and connection tasks."""
-        if self.task is not None and not self.task.done():
-            self.task.cancel()
-            with self.assertRaises(asyncio.CancelledError):
-                await self.task
-        await self.gateway.stop()
 
-    def receive(self, message):
-        """Feed fragmented bytes through the real serial protocol and async jobs."""
+@pytest.fixture
+def writes():
+    """Record writes through the connected byte transport."""
+    return []
+
+
+@pytest.fixture
+def connection(writes):
+    """Provide a byte transport for the real serial protocol."""
+    connection = mock.Mock()
+    connection.write.side_effect = writes.append
+    return connection
+
+
+@pytest_asyncio.fixture
+async def gateway(events, connection):
+    """Start a gateway with a serial transport that can reconnect."""
+    gateway = BaseAsyncGateway(
+        None, protocol_version="2.3", event_callback=events.append
+    )
+
+    async def connect(transport):
+        """Reattach the serial protocol to the connected byte transport."""
+        transport.protocol.connection_made(connection)
+
+    gateway.tasks.transport = AsyncTransport(gateway, connect)
+    await gateway.start()
+    try:
+        yield gateway
+    finally:
+        await gateway.stop()
+
+
+@pytest.fixture
+def receive(gateway):
+    """Feed fragmented bytes through the real serial protocol and async jobs."""
+
+    def receive(message):
+        """Send the message in fragments."""
         data = message.encode()
         for offset in range(0, len(data), 3):
-            self.transport.protocol.data_received(data[offset : offset + 3])
+            gateway.tasks.transport.protocol.data_received(data[offset : offset + 3])
 
-    async def arm(self, **kwargs):
-        """Start an install and let it send its one direct reboot."""
-        self.progress.clear()
-        self.task = asyncio.create_task(
-            self.gateway.install_firmware(
-                31, self.image, progress_callback=self.progress.append, **kwargs
-            )
-        )
+    return receive
+
+
+@pytest_asyncio.fixture
+async def start_install():
+    """Finish or cancel every installation started by a test."""
+    tasks = []
+
+    async def start_install(gateway, **kwargs):
+        """Launch an install and let it send its reboot."""
+        task = asyncio.create_task(gateway.install_firmware(31, IMAGE, **kwargs))
+        tasks.append(task)
         await asyncio.sleep(0)
-        assert self.writes == [b"31;255;3;0;13;\n"]
-        return self.task
+        return task
 
-    def offer(self):
-        """Present the initial bootloader config and check the four-word offer."""
-        self.receive(line(0, self.current.payload))
-        assert (
-            self.writes[-1] == line(1, words(*self.image.image_words).lower()).encode()
-        )
+    yield start_install
+    for task in tasks:
+        task.cancel()
+    await asyncio.gather(*tasks, return_exceptions=True)
 
-    def transfer(self):
-        """Request descending blocks and an initial duplicate."""
-        order = list(reversed(range(self.image.blocks)))
+
+@pytest.fixture
+def arm(gateway, progress, writes, start_install):
+    """Start an install and verify that it sends one direct reboot."""
+
+    async def arm(**kwargs):
+        """Install the fixture image on the target node."""
+        progress.clear()
+        task = await start_install(gateway, progress_callback=progress.append, **kwargs)
+        assert writes == [REBOOT]
+        return task
+
+    return arm
+
+
+@pytest.fixture
+def offer(receive, writes):
+    """Present the initial bootloader config and check the four-word offer."""
+
+    def offer():
+        """Send a valid config request for the running image."""
+        receive(line(0, CURRENT_CONFIG.payload))
+        assert writes[-1] == line(1, words(*IMAGE.image_words).lower()).encode()
+
+    return offer
+
+
+@pytest.fixture
+def transfer(receive, writes, progress):
+    """Request descending blocks and an initial duplicate."""
+
+    def transfer():
+        """Transfer and verify the image bytes and progress."""
+        order = list(reversed(range(IMAGE.blocks)))
         order.insert(1, order[0])
         for index in order:
-            self.receive(line(2, words(42, 9, index)))
+            receive(line(2, words(42, 9, index)))
             expected = words(42, 9, index).lower()
-            expected += self.image.data[index * 16 : (index + 1) * 16].hex()
-            assert self.writes[-1] == line(3, expected).encode()
-        assert self.progress[-1] == 99
-        assert self.progress == sorted(set(self.progress))
+            expected += IMAGE.data[index * 16 : (index + 1) * 16].hex()
+            assert writes[-1] == line(3, expected).encode()
+        assert progress[-1] == 99
+        assert progress == sorted(set(progress))
 
-    async def test_complete_config_then_fresh_application(self):
-        """Neither transfer completion nor bootloader config proves running code."""
-        await self.arm()
-        assert 31 not in self.gateway.sensors
-        self.offer()
-        self.receive(line(17, "2.3.2", kind=0))
-        self.transfer()
-        self.receive(line(22, "1", kind=3))
-        assert not self.task.done()
-        self.receive(line(0, self.final.payload))
-        assert (
-            self.writes[-1] == line(1, words(*self.image.image_words).lower()).encode()
-        )
-        assert not self.task.done()
-        self.receive(line(17, "2.3.2", node=32, kind=0))
-        self.receive(line(22, "2", ack=1, kind=3))
-        assert not self.task.done()
-        self.receive(line(17, "2.3.2", kind=0))
-        assert await self.task == self.final
-        assert self.progress[-1] == 100
-        assert self.gateway.firmware_configs[31] == self.final
-        assert self.writes.count(b"31;255;3;0;13;\n") == 1
-        assert not self.gateway.sensors[31].reboot
-        assert not self.gateway.tasks.ota.firmware
+    return transfer
 
-    async def test_discovery_before_presentation(self):
-        """Expose validated capability announcements through the existing event API."""
-        configs = self.gateway.firmware_configs
-        self.receive(line(0, self.current.payload))
-        assert configs[31] == self.current
-        assert 31 not in self.gateway.sensors
-        assert self.events[-1].node_id == 31
-        assert self.events[-1].payload == self.current.payload
-        with self.assertRaises(TypeError):
-            configs[31] = self.final
-        before = len(self.events)
-        for message in (
-            line(0, "xx"),
-            line(0, words(42, 9, 8, 123)),
-            line(0, self.current.payload, ack=1),
-            line(0, self.current.payload, child=1),
-            line(0, self.current.payload, node=0),
-            line(0, self.current.payload, node=255),
-        ):
-            self.receive(message)
-        assert len(self.events) == before
-        assert configs[31] == self.current
 
-    async def test_wrong_target_child_and_echo(self):
-        """Invalid envelopes cannot arm an offer, serve a block or prove install."""
-        await self.arm()
-        for message in (
-            line(0, self.current.payload, node=32),
-            line(0, self.current.payload, child=1),
-            line(0, self.current.payload, ack=1),
-        ):
-            self.receive(message)
-        assert not self.progress
-        self.offer()
-        before = len(self.writes)
-        for message in (
-            line(2, words(42, 9, 0), node=32),
-            line(2, words(42, 9, 0), child=1),
-            line(2, words(42, 9, 0), ack=1),
-        ):
-            self.receive(message)
-        assert len(self.writes) == before
-        self.transfer()
-        self.receive(line(0, self.final.payload))
-        self.receive(line(11, "new sketch", kind=3))
-        assert await self.task == self.final
+@pytest.mark.asyncio
+async def test_complete_config_then_fresh_application(
+    arm, gateway, offer, progress, receive, transfer, writes
+):
+    """Neither transfer completion nor bootloader config proves running code."""
+    task = await arm()
+    assert 31 not in gateway.sensors
+    offer()
+    receive(line(17, "2.3.2", kind=0))
+    transfer()
+    receive(line(22, "1", kind=3))
+    assert not task.done()
+    receive(line(0, FINAL_CONFIG.payload))
+    assert writes[-1] == line(1, words(*IMAGE.image_words).lower()).encode()
+    assert not task.done()
+    receive(line(17, "2.3.2", node=32, kind=0))
+    receive(line(22, "2", ack=1, kind=3))
+    assert not task.done()
+    receive(line(17, "2.3.2", kind=0))
+    assert await task == FINAL_CONFIG
+    assert progress[-1] == 100
+    assert gateway.firmware_configs[31] == FINAL_CONFIG
+    assert writes.count(REBOOT) == 1
+    assert not gateway.sensors[31].reboot
+    assert not gateway.tasks.ota.firmware
 
-    async def test_wrong_block_and_malformed_messages(self):
-        """Reject corrupt block requests and requests for another cached image."""
-        for payload in (
-            words(43, 9, 0),
-            words(42, 10, 0),
-            words(42, 9, self.image.blocks),
-            words(42, 9, 65535),
-            "xx",
-            words(42, 9),
-            words(42, 9, 0, 1),
-        ):
-            with self.subTest(payload=payload):
-                self.writes.clear()
-                await self.arm()
-                self.offer()
-                before = len(self.writes)
-                self.receive(line(2, payload))
-                with self.assertRaises(FirmwareUpdateError):
-                    await self.task
-                assert len(self.writes) == before
-                assert 100 not in self.progress
 
-    async def test_bad_initial_config(self):
-        """Reject malformed and wrong-type initial announcements without an offer."""
-        for payload in (
-            "xx",
-            words(42, 9, 1, 2),
-            words(43, 8, 8, 123, 1),
-            self.final.payload,
-        ):
-            with self.subTest(payload=payload):
-                self.writes.clear()
-                await self.arm()
-                self.receive(line(0, payload))
-                with self.assertRaises(FirmwareUpdateError):
-                    await self.task
-                assert self.writes == [b"31;255;3;0;13;\n"]
+@pytest.mark.asyncio
+async def test_discovery_before_presentation(events, gateway, receive):
+    """Expose validated capability announcements through the existing event API."""
+    configs = gateway.firmware_configs
+    receive(line(0, CURRENT_CONFIG.payload))
+    assert configs[31] == CURRENT_CONFIG
+    assert 31 not in gateway.sensors
+    assert events[-1].node_id == 31
+    assert events[-1].payload == CURRENT_CONFIG.payload
+    with pytest.raises(TypeError):
+        configs[31] = FINAL_CONFIG
+    before = len(events)
+    for message in (
+        line(0, "xx"),
+        line(0, words(42, 9, 8, 123)),
+        line(0, CURRENT_CONFIG.payload, ack=1),
+        line(0, CURRENT_CONFIG.payload, child=1),
+        line(0, CURRENT_CONFIG.payload, node=0),
+        line(0, CURRENT_CONFIG.payload, node=255),
+    ):
+        receive(message)
+    assert len(events) == before
+    assert configs[31] == CURRENT_CONFIG
 
-    async def test_wrong_running_image(self):
-        """A version rollback or changed type, count or CRC fails after full serving."""
-        for field in range(4):
-            with self.subTest(field=field):
-                self.writes.clear()
-                await self.arm()
-                self.offer()
-                self.transfer()
-                values = list(self.final.image_words)
-                values[field] ^= 1
-                before = len(self.writes)
-                self.receive(line(0, words(*values, 3)))
-                self.receive(line(17, "2.3.2", kind=0))
-                with self.assertRaises(FirmwareUpdateError):
-                    await self.task
-                assert len(self.writes) == before
-                assert 100 not in self.progress
 
-    async def test_active_target_defers_discovery_requests(self):
-        """Avoid provoking a bootloader config restart while discovery is incomplete."""
-        await self.arm()
-        self.offer()
-        before = len(self.writes)
-        self.receive(line(11, "starting application", kind=3))
-        self.receive(line(22, "1", kind=3))
-        self.receive(line(1, "state", kind=1, child=19))
-        assert len(self.writes) == before
-        assert not self.gateway.is_sensor(31)
-        assert len(self.writes) == before
-        self.gateway.is_sensor(32)
-        assert self.writes[-1] == b"32;255;3;0;19;\n"
-        self.task.cancel()
-        with self.assertRaises(asyncio.CancelledError):
-            await self.task
-        self.gateway.is_sensor(31)
-        assert self.writes[-1] == b"31;255;3;0;19;\n"
+@pytest.mark.asyncio
+async def test_wrong_target_child_and_echo(
+    arm, offer, progress, receive, transfer, writes
+):
+    """Invalid envelopes cannot arm an offer, serve a block or prove install."""
+    task = await arm()
+    for message in (
+        line(0, CURRENT_CONFIG.payload, node=32),
+        line(0, CURRENT_CONFIG.payload, child=1),
+        line(0, CURRENT_CONFIG.payload, ack=1),
+    ):
+        receive(message)
+    assert not progress
+    offer()
+    before = len(writes)
+    for message in (
+        line(2, words(42, 9, 0), node=32),
+        line(2, words(42, 9, 0), child=1),
+        line(2, words(42, 9, 0), ack=1),
+    ):
+        receive(message)
+    assert len(writes) == before
+    transfer()
+    receive(line(0, FINAL_CONFIG.payload))
+    receive(line(11, "new sketch", kind=3))
+    assert await task == FINAL_CONFIG
 
-    async def test_missing_config_requests_one_presentation_per_phase(self):
-        """Recover lost USB announcements without extending deadlines or replaying."""
-        await self.arm()
-        session = self.gateway._firmware_session  # pylint: disable=protected-access
-        activity, deadline = session.last_activity, session.deadline
-        self.gateway.logic(line(11, "cached app", kind=3), retained=True)
-        self.gateway.logic(line(11, "unknown provenance", kind=3), retained=None)
-        self.receive(line(11, "another node", node=32, kind=3))
-        assert b"31;255;3;0;19;\n" not in self.writes
-        self.receive(line(11, "running app", kind=3))
-        self.receive(line(12, "v8", kind=3))
-        assert self.writes.count(b"31;255;3;0;19;\n") == 1
-        assert (session.last_activity, session.deadline) == (activity, deadline)
-        self.offer()
-        self.receive(line(11, "delayed app", kind=3))
-        assert self.writes.count(b"31;255;3;0;19;\n") == 1
-        self.transfer()
-        confirmation_deadline = session.confirmation_deadline
-        self.receive(line(11, "booted app", kind=3))
-        self.receive(line(12, "v9", kind=3))
-        assert self.writes.count(b"31;255;3;0;19;\n") == 2
-        assert session.confirmation_deadline == confirmation_deadline
-        assert not self.task.done()
-        self.receive(line(0, self.final.payload))
-        assert not self.task.done()
-        self.receive(line(11, "confirmed app", kind=3))
-        assert await self.task == self.final
-        assert self.writes.count(b"31;255;3;0;13;\n") == 1
 
-    async def test_initial_handshake_retransmission(self):
-        """Identical pre-block handshakes reuse the offer with unchanged deadlines."""
-        await self.arm()
-        self.offer()
-        session = self.gateway._firmware_session  # pylint: disable=protected-access
-        deadline, activity = session.deadline, session.last_activity
-        first_offer = self.writes[-1]
-        self.offer()
-        assert self.writes[-1] == first_offer
-        assert (session.deadline, session.last_activity) == (deadline, activity)
-        assert self.progress == [0]
-        self.transfer()
-        self.receive(line(0, self.final.payload))
-        self.receive(line(17, "2.3.2", kind=0))
-        assert await self.task == self.final
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "payload",
+    (
+        words(43, 9, 0),
+        words(42, 10, 0),
+        words(42, 9, IMAGE.blocks),
+        words(42, 9, 65535),
+        "xx",
+        words(42, 9),
+        words(42, 9, 0, 1),
+    ),
+)
+async def test_wrong_block_and_malformed_messages(
+    payload, arm, offer, progress, receive, writes
+):
+    """Reject corrupt block requests and requests for another cached image."""
+    task = await arm()
+    offer()
+    before = len(writes)
+    receive(line(2, payload))
+    with pytest.raises(FirmwareUpdateError):
+        await task
+    assert len(writes) == before
+    assert 100 not in progress
 
-    async def test_handshake_change_and_post_block_retransmission(self):
-        """Changed initial config or stale config after first block cannot restart."""
-        for payload, started in (
-            (words(42, 7, 8, 123, 0x0301), False),
-            (self.current.payload, True),
-        ):
-            with self.subTest(started=started):
-                self.writes.clear()
-                await self.arm()
-                self.offer()
-                if started:
-                    self.receive(line(2, words(42, 9, 0)))
-                before = len(self.writes)
-                self.receive(line(0, payload))
-                with self.assertRaises(FirmwareUpdateError):
-                    await self.task
-                assert len(self.writes) == before
 
-    async def test_config_before_all_blocks(self):
-        """Matching config cannot bypass coverage of all blocks."""
-        await self.arm()
-        self.offer()
-        self.receive(line(2, words(42, 9, 0)))
-        self.receive(line(0, self.final.payload))
-        with self.assertRaises(FirmwareUpdateError):
-            await self.task
-        assert 100 not in self.progress
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "payload",
+    (
+        "xx",
+        words(42, 9, 1, 2),
+        words(43, 8, 8, 123, 1),
+        FINAL_CONFIG.payload,
+    ),
+)
+async def test_bad_initial_config(payload, arm, receive, writes):
+    """Reject malformed and wrong-type initial announcements without an offer."""
+    task = await arm()
+    receive(line(0, payload))
+    with pytest.raises(FirmwareUpdateError):
+        await task
+    assert writes == [REBOOT]
 
-    async def test_timeouts(self):
-        """Initial config, block inactivity and missing app proof are bounded."""
-        for phase in ("config", "transfer", "proof"):
-            with self.subTest(phase=phase):
-                self.writes.clear()
-                await self.arm(timeout=0.02, confirmation_timeout=0.02)
-                if phase != "config":
-                    self.offer()
-                if phase == "proof":
-                    self.transfer()
-                    self.receive(line(0, self.final.payload))
-                with self.assertRaises(FirmwareUpdateTimeout):
-                    await self.task
-                assert 100 not in self.progress
-                assert self.writes.count(b"31;255;3;0;13;\n") == 1
-                before = len(self.writes)
-                self.receive(line(2, words(42, 9, 0)))
-                assert len(self.writes) == before
 
-    async def test_duplicates_cannot_extend_whole_deadline(self):
-        """Bound incomplete transfers despite repeated valid requests."""
-        await self.arm(timeout=0.01)
-        self.offer()
-        while not self.task.done():
-            self.receive(line(2, words(42, 9, 0)))
-            await asyncio.sleep(0.001)
-        with self.assertRaises(FirmwareUpdateTimeout):
-            await self.task
-        assert self.progress[-1] < 99
+@pytest.mark.asyncio
+@pytest.mark.parametrize("field", range(4))
+async def test_wrong_running_image(
+    field, arm, offer, progress, receive, transfer, writes
+):
+    """A version rollback or changed type, count or CRC fails after full serving."""
+    task = await arm()
+    offer()
+    transfer()
+    values = list(FINAL_CONFIG.image_words)
+    values[field] ^= 1
+    before = len(writes)
+    receive(line(0, words(*values, 3)))
+    receive(line(17, "2.3.2", kind=0))
+    with pytest.raises(FirmwareUpdateError):
+        await task
+    assert len(writes) == before
+    assert 100 not in progress
 
-    async def test_cancel_busy_and_no_replay(self):
-        """Clear cancellation without creating legacy resume or reboot jobs."""
-        await self.arm()
-        with self.assertRaises(FirmwareUpdateBusy):
-            await self.gateway.install_firmware(32, self.image)
-        with self.assertRaises(FirmwareUpdateBusy):
-            await self.gateway.update_fw(31, 42, 9)
-        self.offer()
-        self.receive(line(2, words(42, 9, 0)))
-        self.task.cancel()
-        with self.assertRaises(asyncio.CancelledError):
-            await self.task
-        before = len(self.writes)
-        self.receive(line(2, words(42, 9, 0)))
-        self.receive(line(0, self.current.payload))
-        assert len(self.writes) == before + 1
-        assert (
-            self.writes[-1]
-            == line(1, words(*self.current.image_words).lower()).encode()
-        )
-        self.writes.clear()
-        await self.arm()
 
-    async def test_reboot_window_disconnects(self):
-        """Preserve the bounded session across both expected USB resets."""
-        await self.arm()
-        self.transport.protocol.connection_lost(None)
-        # Unrelated outgoing traffic is dropped during expected re-enumeration.
-        self.gateway.send("32;255;3;0;18;\n")
-        await asyncio.sleep(0)
-        # Clean connection loss also reconnects during the expected reboot.
-        assert self.transport.protocol.transport is self.connection
-        self.offer()
-        self.transfer()
-        self.transport.protocol.connection_lost(OSError("USB re-enumeration"))
-        self.gateway.send("32;255;3;0;18;\n")
-        await asyncio.sleep(0)
-        self.receive(line(0, self.final.payload))
-        self.receive(line(17, "2.3.2", kind=0))
-        assert await self.task == self.final
-        assert self.writes.count(b"31;255;3;0;13;\n") == 1
+@pytest.mark.asyncio
+async def test_active_target_defers_discovery_requests(
+    arm, gateway, offer, receive, writes
+):
+    """Avoid provoking a bootloader config restart while discovery is incomplete."""
+    task = await arm()
+    offer()
+    before = len(writes)
+    receive(line(11, "starting application", kind=3))
+    receive(line(22, "1", kind=3))
+    receive(line(1, "state", kind=1, child=19))
+    assert len(writes) == before
+    assert not gateway.is_sensor(31)
+    assert len(writes) == before
+    gateway.is_sensor(32)
+    assert writes[-1] == b"32;255;3;0;19;\n"
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    gateway.is_sensor(31)
+    assert writes[-1] == b"31;255;3;0;19;\n"
 
-    async def test_midtransfer_disconnect_and_stop(self):
-        """Transfer disconnect and explicit stop remain terminal in every phase."""
-        for phase in ("config", "transfer", "confirm"):
-            with self.subTest(phase=phase):
-                self.writes.clear()
-                await self.arm()
-                if phase != "config":
-                    self.offer()
-                if phase == "confirm":
-                    self.transfer()
-                if phase == "transfer":
-                    self.transport.protocol.connection_lost(None)
-                else:
-                    await self.gateway.stop()
-                with self.assertRaises(FirmwareUpdateError):
-                    await self.task
-                self.transport = AsyncTransport(
-                    self.gateway,
-                    self.transport._connect,  # pylint: disable=protected-access
-                )
-                self.gateway.tasks.transport = self.transport
-                await self.gateway.start()
-                before = len(self.writes)
-                self.receive(line(2, words(42, 9, 0)))
-                assert len(self.writes) == before
 
-    async def test_install_without_connected_transport(self):
-        """Reject a reboot that cannot be written; reconnect must not replay it."""
-        self.transport.protocol.transport = None
-        self.task = asyncio.create_task(self.gateway.install_firmware(31, self.image))
-        with self.assertRaises(FirmwareUpdateError):
-            await self.task
-        assert not self.writes
-        await self.transport.connect()
-        self.receive(line(0, self.current.payload))
-        assert self.writes == [
-            line(1, words(*self.current.image_words).lower()).encode()
-        ]
+@pytest.mark.asyncio
+async def test_missing_config_requests_one_presentation_per_phase(
+    arm, gateway, offer, receive, transfer, writes
+):
+    """Recover lost USB announcements without extending deadlines or replaying."""
+    task = await arm()
+    session = gateway.tasks.ota.session
+    activity, deadline = session.last_activity, session.deadline
+    receive(line(11, "another node", node=32, kind=3))
+    assert b"31;255;3;0;19;\n" not in writes
+    receive(line(11, "running app", kind=3))
+    receive(line(12, "v8", kind=3))
+    assert writes.count(b"31;255;3;0;19;\n") == 1
+    assert (session.last_activity, session.deadline) == (activity, deadline)
+    offer()
+    receive(line(11, "delayed app", kind=3))
+    assert writes.count(b"31;255;3;0;19;\n") == 1
+    transfer()
+    confirmation_deadline = session.confirmation_deadline
+    receive(line(11, "booted app", kind=3))
+    receive(line(12, "v9", kind=3))
+    assert writes.count(b"31;255;3;0;19;\n") == 2
+    assert session.confirmation_deadline == confirmation_deadline
+    assert not task.done()
+    receive(line(0, FINAL_CONFIG.payload))
+    assert not task.done()
+    receive(line(11, "confirmed app", kind=3))
+    assert await task == FINAL_CONFIG
+    assert writes.count(REBOOT) == 1
 
-    async def test_send_error_clears_session(self):
-        """A failed initial write cannot turn into a later replayed install."""
-        self.connection.write.side_effect = OSError("transport write failed")
-        self.task = asyncio.create_task(self.gateway.install_firmware(31, self.image))
-        with self.assertRaises(FirmwareUpdateError):
-            await self.task
-        assert not self.gateway.tasks.ota.requested
 
-    async def test_invalid_arguments_and_legacy_conflict(self):
-        """Reject invalid inputs before reboot and isolate queued legacy updates."""
-        for node in (0, 255, -1, True, "31"):
-            with self.assertRaises(ValueError):
-                await self.gateway.install_firmware(node, self.image)
-        for value in (0, -1, float("nan"), float("inf"), "1"):
-            with self.assertRaises(ValueError):
-                await self.gateway.install_firmware(31, self.image, timeout=value)
-            with self.assertRaises(ValueError):
-                await self.gateway.install_firmware(
-                    31, self.image, confirmation_timeout=value
-                )
-        with self.assertRaises(ValueError):
-            await self.gateway.install_firmware(31, b"bad")
-        self.gateway.tasks.ota.requested[31] = (42, 8)
-        with self.assertRaises(FirmwareUpdateBusy):
-            await self.gateway.install_firmware(31, self.image)
-        assert not self.writes
+@pytest.mark.asyncio
+async def test_initial_handshake_retransmission(
+    arm, gateway, offer, progress, receive, transfer, writes
+):
+    """Identical pre-block handshakes reuse the offer with unchanged deadlines."""
+    task = await arm()
+    offer()
+    session = gateway.tasks.ota.session
+    deadline, activity = session.deadline, session.last_activity
+    first_offer = writes[-1]
+    offer()
+    assert writes[-1] == first_offer
+    assert (session.deadline, session.last_activity) == (deadline, activity)
+    assert progress == [0]
+    transfer()
+    receive(line(0, FINAL_CONFIG.payload))
+    receive(line(17, "2.3.2", kind=0))
+    assert await task == FINAL_CONFIG
 
-    async def test_late_proof_cannot_bypass_deadline(self):
-        """Reject late application messages even before timeout handling runs."""
-        await self.arm()
-        self.offer()
-        self.transfer()
-        self.receive(line(0, self.final.payload))
-        session = self.gateway._firmware_session  # pylint: disable=protected-access
-        with mock.patch.object(
-            session.loop, "time", return_value=session.confirmation_deadline + 1
-        ):
-            self.receive(line(17, "2.3.2", kind=0))
-        with self.assertRaises(FirmwareUpdateTimeout):
-            await self.task
-        assert 100 not in self.progress
 
-    async def test_legacy_import_race(self):
-        """A legacy file import reserves its operation before executor suspension."""
-        self.gateway.tasks.update_fw = mock.AsyncMock()
-        entered, release = asyncio.Event(), asyncio.Event()
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "payload,started",
+    (
+        (words(42, 7, 8, 123, 0x0301), False),
+        (CURRENT_CONFIG.payload, True),
+    ),
+)
+async def test_handshake_change_and_post_block_retransmission(
+    payload, started, arm, offer, receive, writes
+):
+    """Changed initial config or stale config after first block cannot restart."""
+    task = await arm()
+    offer()
+    if started:
+        receive(line(2, words(42, 9, 0)))
+    before = len(writes)
+    receive(line(0, payload))
+    with pytest.raises(FirmwareUpdateError):
+        await task
+    assert len(writes) == before
 
-        async def importing(*_args, **_kwargs):
-            """Hold legacy work at the file-import suspension point."""
-            entered.set()
-            await release.wait()
 
-        self.gateway.tasks.update_fw.side_effect = importing
-        legacy = asyncio.create_task(
-            self.gateway.update_fw(31, 42, 9, fw_path="test.hex")
-        )
-        await entered.wait()
+@pytest.mark.asyncio
+async def test_config_before_all_blocks(arm, offer, progress, receive):
+    """Matching config cannot bypass coverage of all blocks."""
+    task = await arm()
+    offer()
+    receive(line(2, words(42, 9, 0)))
+    receive(line(0, FINAL_CONFIG.payload))
+    with pytest.raises(FirmwareUpdateError):
+        await task
+    assert 100 not in progress
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("phase", ("config", "transfer", "proof"))
+async def test_timeouts(phase, arm, offer, progress, receive, transfer, writes):
+    """Initial config, block inactivity and missing app proof are bounded."""
+    task = await arm(timeout=0.02, confirmation_timeout=0.02)
+    if phase != "config":
+        offer()
+    if phase == "proof":
+        transfer()
+        receive(line(0, FINAL_CONFIG.payload))
+    with pytest.raises(FirmwareUpdateTimeout):
+        await task
+    assert 100 not in progress
+    assert writes.count(REBOOT) == 1
+    before = len(writes)
+    receive(line(2, words(42, 9, 0)))
+    assert len(writes) == before
+
+
+@pytest.mark.asyncio
+async def test_duplicates_cannot_extend_whole_deadline(arm, offer, progress, receive):
+    """Bound incomplete transfers despite repeated valid requests."""
+    task = await arm(timeout=0.01)
+    offer()
+    while not task.done():
+        receive(line(2, words(42, 9, 0)))
+        await asyncio.sleep(0.001)
+    with pytest.raises(FirmwareUpdateTimeout):
+        await task
+    assert progress[-1] < 99
+
+
+@pytest.mark.asyncio
+async def test_cancel_busy_and_no_replay(arm, gateway, offer, receive, writes):
+    """Clear cancellation without creating legacy resume or reboot jobs."""
+    task = await arm()
+    with pytest.raises(FirmwareUpdateBusy):
+        await gateway.install_firmware(32, IMAGE)
+    with pytest.raises(FirmwareUpdateBusy):
+        await gateway.update_fw(31, 42, 9)
+    offer()
+    receive(line(2, words(42, 9, 0)))
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    before = len(writes)
+    receive(line(2, words(42, 9, 0)))
+    receive(line(0, CURRENT_CONFIG.payload))
+    assert len(writes) == before + 1
+    assert writes[-1] == line(1, words(*CURRENT_CONFIG.image_words).lower()).encode()
+    writes.clear()
+    await arm()
+
+
+@pytest.mark.asyncio
+async def test_reboot_window_disconnects(
+    arm, connection, gateway, offer, receive, transfer, writes
+):
+    """Preserve the bounded session across both expected USB resets."""
+    task = await arm()
+    gateway.tasks.transport.protocol.connection_lost(None)
+    # Unrelated outgoing traffic is dropped during expected re-enumeration.
+    gateway.send("32;255;3;0;18;\n")
+    await asyncio.sleep(0)
+    # Clean connection loss also reconnects during the expected reboot.
+    assert gateway.tasks.transport.protocol.transport is connection
+    offer()
+    transfer()
+    gateway.tasks.transport.protocol.connection_lost(OSError("USB re-enumeration"))
+    gateway.send("32;255;3;0;18;\n")
+    await asyncio.sleep(0)
+    receive(line(0, FINAL_CONFIG.payload))
+    receive(line(17, "2.3.2", kind=0))
+    assert await task == FINAL_CONFIG
+    assert writes.count(REBOOT) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("phase", ("config", "transfer", "confirm"))
+async def test_midtransfer_disconnect_and_stop(
+    phase, arm, gateway, offer, receive, transfer, writes
+):
+    """Transfer disconnect and explicit stop remain terminal in every phase."""
+    task = await arm()
+    if phase != "config":
+        offer()
+    if phase == "confirm":
+        transfer()
+    if phase == "transfer":
+        gateway.tasks.transport.protocol.connection_lost(None)
+    else:
+        await gateway.stop()
+    with pytest.raises(FirmwareUpdateError):
+        await task
+    gateway.tasks.transport = AsyncTransport(
+        gateway,
+        gateway.tasks.transport._connect,  # pylint: disable=protected-access
+    )
+    await gateway.start()
+    before = len(writes)
+    receive(line(2, words(42, 9, 0)))
+    assert len(writes) == before
+
+
+@pytest.mark.asyncio
+async def test_install_without_connected_transport(gateway, receive, writes):
+    """Reject a reboot that cannot be written; reconnect must not replay it."""
+    gateway.tasks.transport.protocol.transport = None
+    with pytest.raises(FirmwareUpdateError):
+        await gateway.install_firmware(31, IMAGE)
+    assert not writes
+    await gateway.tasks.transport.connect()
+    receive(line(0, CURRENT_CONFIG.payload))
+    assert writes == [line(1, words(*CURRENT_CONFIG.image_words).lower()).encode()]
+
+
+@pytest.mark.asyncio
+async def test_send_error_clears_session(connection, gateway):
+    """A failed initial write cannot turn into a later replayed install."""
+    connection.write.side_effect = OSError("transport write failed")
+    with pytest.raises(FirmwareUpdateError):
+        await gateway.install_firmware(31, IMAGE)
+    assert not gateway.tasks.ota.requested
+
+
+@pytest.mark.asyncio
+async def test_invalid_arguments_and_legacy_conflict(gateway, writes):
+    """Reject invalid inputs before reboot and isolate queued legacy updates."""
+    for node in (0, 255, -1, True, "31"):
+        with pytest.raises(ValueError):
+            await gateway.install_firmware(node, IMAGE)
+    for value in (0, -1, float("nan"), float("inf"), "1"):
+        with pytest.raises(ValueError):
+            await gateway.install_firmware(31, IMAGE, timeout=value)
+        with pytest.raises(ValueError):
+            await gateway.install_firmware(31, IMAGE, confirmation_timeout=value)
+    with pytest.raises(ValueError):
+        await gateway.install_firmware(31, b"bad")
+    gateway.tasks.ota.requested[31] = (42, 8)
+    with pytest.raises(FirmwareUpdateBusy):
+        await gateway.install_firmware(31, IMAGE)
+    assert not writes
+
+
+@pytest.mark.asyncio
+async def test_late_proof_cannot_bypass_deadline(
+    arm, gateway, offer, progress, receive, transfer
+):
+    """Reject late application messages even before timeout handling runs."""
+    task = await arm()
+    offer()
+    transfer()
+    receive(line(0, FINAL_CONFIG.payload))
+    session = gateway.tasks.ota.session
+    with mock.patch.object(
+        session.loop, "time", return_value=session.confirmation_deadline + 1
+    ):
+        receive(line(17, "2.3.2", kind=0))
+    with pytest.raises(FirmwareUpdateTimeout):
+        await task
+    assert 100 not in progress
+
+
+@pytest.mark.asyncio
+async def test_legacy_import_race(gateway, writes):
+    """A legacy file import reserves its operation before executor suspension."""
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def importing(*_args, **_kwargs):
+        """Hold legacy work at the file-import suspension point."""
+        entered.set()
+        await release.wait()
+
+    loop = asyncio.get_running_loop()
+    with mock.patch.object(loop, "run_in_executor", side_effect=importing):
+        legacy = asyncio.create_task(gateway.update_fw(31, 42, 9, fw_path="test.hex"))
         try:
-            with self.assertRaises(FirmwareUpdateBusy):
-                await self.gateway.install_firmware(31, self.image)
+            await asyncio.wait_for(entered.wait(), 1)
+            with pytest.raises(FirmwareUpdateBusy):
+                await gateway.install_firmware(31, IMAGE)
         finally:
             release.set()
             await legacy
-        assert not self.writes
+    assert not writes
 
 
-class TestMQTTAndTCP(IsolatedAsyncioTestCase):
-    """Exercise alternate async gateway message and disconnect paths."""
-
-    async def test_mqtt_pipeline_nonretained(self):
-        """Subscribe before presentation and send OTA replies without retention."""
-        publish, subscribe = mock.Mock(), mock.Mock()
-        gateway = AsyncMQTTGateway(publish, subscribe, protocol_version="2.3")
-        await gateway.start()
-        subscribe.assert_any_call("/+/255/4/+/+", gateway.tasks.transport.recv, 0)
-        image = FirmwareImage.from_bytes(b"x", 42, 9)
-        task = asyncio.create_task(gateway.install_firmware(31, image))
-        await asyncio.sleep(0)
-        publish.assert_called_with("/31/255/3/0/13", "", 0, False)
-        gateway.tasks.transport.recv("/31/255/4/0/0", words(42, 8, 8, 1, 3), 0, False)
-        for index in range(image.blocks):
-            gateway.tasks.transport.recv("/31/255/4/0/2", words(42, 9, index), 0, False)
-        gateway.tasks.transport.recv(
-            "/31/255/4/0/0", words(*image.image_words, 3), 0, False
-        )
-        assert not task.done()
-        gateway.tasks.transport.recv("/31/255/0/0/17", "2.3.2", 0, False)
-        assert (await task).image_words == image.image_words
-        assert all(call.args[-1] is False for call in publish.call_args_list)
+@pytest_asyncio.fixture
+async def mqtt_gateway():
+    """Connect an async MQTT gateway to mock broker callbacks."""
+    publish, subscribe = mock.Mock(), mock.Mock()
+    gateway = AsyncMQTTGateway(publish, subscribe, protocol_version="2.3")
+    await gateway.start()
+    try:
+        yield gateway, publish, subscribe
+    finally:
         await gateway.stop()
 
-    async def test_tcp_connection_lost(self):
-        """TCP disconnect notifies the session and preserves the public callback."""
-        gateway = AsyncTCPGateway("localhost", protocol_version="2.3")
-        gateway.on_conn_lost = mock.Mock()
-        connection = mock.Mock()
-        gateway.tasks.transport.protocol.connection_made(connection)
-        task = asyncio.create_task(
-            gateway.install_firmware(31, FirmwareImage.from_bytes(b"x", 42, 9))
-        )
-        await asyncio.sleep(0)
+
+@pytest.mark.asyncio
+async def test_mqtt_pipeline_nonretained(mqtt_gateway, start_install):
+    """Subscribe before presentation and send OTA replies without retention."""
+    gateway, publish, subscribe = mqtt_gateway
+    receive = gateway.tasks.transport.recv
+    subscribe.assert_any_call("/+/255/4/+/+", receive, 0)
+    task = await start_install(gateway)
+    publish.assert_called_with("/31/255/3/0/13", "", 0, False)
+    receive("/31/255/4/0/0", words(42, 8, 8, 1, 3), 0, False)
+    for index in range(IMAGE.blocks):
+        receive("/31/255/4/0/2", words(42, 9, index), 0, False)
+    receive("/31/255/4/0/0", words(*IMAGE.image_words, 3), 0, False)
+    assert not task.done()
+    receive("/31/255/0/0/17", "2.3.2", 0, False)
+    assert (await task).image_words == IMAGE.image_words
+    assert all(call.args[-1] is False for call in publish.call_args_list)
+
+
+@pytest.mark.asyncio
+async def test_tcp_connection_lost(start_install):
+    """TCP disconnect notifies the session and preserves the public callback."""
+    gateway = AsyncTCPGateway("localhost", protocol_version="2.3")
+    gateway.on_conn_lost = mock.Mock()
+    gateway.tasks.transport.protocol.connection_made(mock.Mock())
+    try:
+        task = await start_install(gateway)
         gateway.tasks.add_job(gateway.logic, line(0, words(42, 8, 8, 1, 3)))
         gateway.tasks.transport.protocol.connection_lost(None)
-        with self.assertRaises(FirmwareUpdateError):
+        with pytest.raises(FirmwareUpdateError):
             await task
         gateway.on_conn_lost.assert_called_once_with(gateway, None)
+    finally:
         await gateway.stop()
 
 
@@ -658,28 +763,15 @@ def test_legacy_wrong_blocks():
     assert gateway.logic(line(0, "xx")) is None
 
 
+@pytest.mark.asyncio
 @pytest.mark.parametrize("protocol", ["1.4", "1.5"])
-def test_missing_config_without_presentation_command(protocol):
+async def test_missing_config_without_presentation_command(protocol, start_install):
     """Old protocols still time out cleanly when they cannot solicit a config."""
-
-    async def exercise():
-        """Feed real application messages after an explicitly requested reboot."""
-        transport = mock.Mock()
-        gateway = BaseAsyncGateway(transport, protocol_version=protocol)
-        task = asyncio.create_task(
-            gateway.install_firmware(
-                31, FirmwareImage.from_bytes(b"firmware", 42, 9), timeout=0.02
-            )
-        )
-        await asyncio.sleep(0)
-        try:
-            gateway.logic(line(17, protocol, kind=0))
-            gateway.logic(line(11, "running application", kind=3))
-            transport.send.assert_called_once_with("31;255;3;0;13;\n")
-            with pytest.raises(FirmwareUpdateTimeout):
-                await task
-        finally:
-            task.cancel()
-            await asyncio.gather(task, return_exceptions=True)
-
-    asyncio.run(exercise())
+    transport = mock.Mock()
+    gateway = BaseAsyncGateway(transport, protocol_version=protocol)
+    task = await start_install(gateway, timeout=0.02)
+    gateway.logic(line(17, protocol, kind=0))
+    gateway.logic(line(11, "running application", kind=3))
+    transport.send.assert_called_once_with(REBOOT.decode())
+    with pytest.raises(FirmwareUpdateTimeout):
+        await task

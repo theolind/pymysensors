@@ -211,26 +211,21 @@ running image or timeout ends the session. No session is persisted or replayed,
 and no reboot is automatically retried. An identical initial config can receive
 the same offer again before any block is served; this does not extend either
 transfer deadline. A stale or changed config after blocks start fails the install.
-MQTT reboot and OTA responses are never retained. MQTT adapters must forward the broker's retain
-flag to the registered receive callback as a fourth argument:
-`callback(message.topic, payload, message.qos, message.retain)`.
-`MQTTTransport.recv(topic, payload, qos, retain=None)` accepts normal sensor data
-without this flag, but native OTA only accepts messages with explicit
-`retain=False`. Retained messages and messages with unknown provenance cannot
-start an offer, request blocks, confirm an image or prove that the application
-is running. Serial `gateway.logic(data, *, retained=False)` defaults to fresh
-transport data. Validated messages passed to the event callback expose this
-provenance as `message.retained` (`False`, `True` or `None`). Only `False` is
-fresh installation evidence.
+MQTT publishes reboots and firmware messages without retention. MQTT adapters
+must pass the broker's retain flag to the registered receive callback as its
+fourth argument, `callback(message.topic, payload, message.qos, message.retain)`.
+Retained messages and messages with an unknown retain flag can still update
+sensor state. Firmware offers, block requests, and confirmation evidence require
+an explicit `retain=False`.
 
-`FirmwareUpdateBusy` rejects concurrent sessions or an active legacy install
-on any node of the gateway. A legacy install releases its reservation after all
-blocks have been served, a matching final config, and fresh application evidence;
-its cached image remains available for a later explicit legacy update.
-`FirmwareUpdateTimeout` distinguishes
-expired deadlines. Both inherit `FirmwareUpdateError`.
+`FirmwareUpdateBusy` is raised if an explicit install is active or a node on the
+same gateway already has an update queued through `update_fw`. The
+`update_fw` reservation ends once every block has been served and the node reports
+the matching configuration followed by fresh application activity. The image
+remains cached for later calls to `update_fw`. Both `FirmwareUpdateBusy` and
+`FirmwareUpdateTimeout` inherit from `FirmwareUpdateError`.
 
-The legacy API below remains separate from the native session.
+#### Queue a firmware update with `update_fw`
 
 Call `Gateway` method `update_fw` to set one or more nodes for OTA
 firmware update. The method takes three positional arguments and one
@@ -243,10 +238,10 @@ optional and should be a path to a hex file with the new firmware.
 GATEWAY.update_fw([1, 2], 1, 2, fw_path='/path/to/firmware.hex')
 ```
 
-After the `update_fw` method has been called the node(s) will be requested
-to restart when pymysensors Gateway receives the next set message. After
-restart and during the MySensors `begin` method, the node will send a firmware
-config request. The pymysensors library will respond to the config request. If
+Use `await gateway.update_fw(...)` for an async gateway. After you queue an
+update, the gateway requests a reboot when it receives the next live set message
+from the target node. After restarting, the node sends a firmware config request
+from the MySensors `begin` method. The pymysensors library will respond to the config request. If
 the node receives a proper firmware config response it will send a firmware
 request for a block of firmware. The pymysensors library will handle this and
 send a firmware response message. The latter request-response conversation will

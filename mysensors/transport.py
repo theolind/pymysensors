@@ -30,22 +30,18 @@ class Transport:
 
     def disconnect(self):
         """Disconnect from the transport."""
-        self.gateway._firmware_connection_lost(  # pylint: disable=protected-access
-            stopping=True
-        )
-        if not self.protocol or not self.protocol.transport:
-            self.protocol = None  # Make sure protocol is None
-            return
-        _LOGGER.info("Disconnecting from gateway")
-        self.protocol.transport.close()
-        self.protocol = None
+        self.gateway.notify_connection_lost(recoverable=False)
+        protocol, self.protocol = self.protocol, None
+        if protocol is not None and protocol.transport is not None:
+            _LOGGER.info("Disconnecting from gateway")
+            protocol.close()
 
     def send(self, message):
         """Write a message to the gateway."""
         if not message:
             return
         if not self.protocol or not self.protocol.transport:
-            self.gateway._firmware_connection_lost()  # pylint: disable=protected-access
+            self.gateway.notify_connection_lost()
             return
         if not self.can_log:
             _LOGGER.debug("Sending %s", message.strip())
@@ -55,11 +51,8 @@ class Transport:
             _LOGGER.error(
                 "Failed writing to transport %s: %s", self.protocol.transport, exc
             )
-            self.gateway._firmware_connection_lost(  # pylint: disable=protected-access
-                stopping=True
-            )
-            self.protocol.transport.close()
-            self.protocol.conn_lost_callback()
+            self.gateway.notify_connection_lost(recoverable=False)
+            self.protocol.close(reconnect=True)
 
 
 class SyncTransport(Transport):
@@ -91,8 +84,9 @@ class AsyncTransport(Transport):
 
         def conn_lost():
             """Handle connection_lost in protocol class."""
-            loop = asyncio.get_running_loop()
-            self.connect_task = loop.create_task(self.connect())
+            if self.protocol is not None:
+                loop = asyncio.get_running_loop()
+                self.connect_task = loop.create_task(self.connect())
 
         if not protocol:
             protocol = AsyncMySensorsProtocol
@@ -113,6 +107,7 @@ class BaseMySensorsProtocol(serial.threaded.LineReader):
         super().__init__()
         self.gateway = gateway
         self.conn_lost_callback = conn_lost_callback
+        self._reconnect_on_close = None
 
     def __repr__(self):
         """Return the representation."""
@@ -121,12 +116,19 @@ class BaseMySensorsProtocol(serial.threaded.LineReader):
     def connection_made(self, transport):
         """Handle created connection."""
         super().connection_made(transport)
+        # A reused protocol can hold a partial line from the previous connection.
         self.buffer = bytearray()
+        self._reconnect_on_close = None
         if hasattr(self.transport, "serial"):
             _LOGGER.info("Connected to %s", self.transport.serial)
         else:
             _LOGGER.info("Connected to %s", self.transport)
         self._connection_made()
+
+    def close(self, *, reconnect=False):
+        """Close the connection and let the loss callback handle any reconnect."""
+        self._reconnect_on_close = reconnect
+        self.transport.close()
 
     def handle_line(self, line):
         """Handle incoming string data one line at a time."""
@@ -148,16 +150,16 @@ class BaseMySensorsProtocol(serial.threaded.LineReader):
 
     def _connection_lost(self, exc):
         """Call connection lost callbacks."""
-        reboot_window = (
-            self.gateway._firmware_connection_lost()  # pylint: disable=protected-access
-        )
+        reconnect = self._reconnect_on_close
+        if reconnect is None:
+            reconnect = self.gateway.notify_connection_lost() or bool(exc)
         if self.gateway.on_conn_lost is not None:
             self.gateway.on_conn_lost(self.gateway, exc)
         if exc:
             _LOGGER.error(exc)
-        if exc or reboot_window:
-            self.conn_lost_callback()
         self.transport = None
+        if reconnect:
+            self.conn_lost_callback()
 
 
 class AsyncMySensorsProtocol(BaseMySensorsProtocol, asyncio.Protocol):
