@@ -1,7 +1,10 @@
 """Handle MySensors OTA FW updates."""
 
+from __future__ import annotations
+
 import asyncio
 import binascii
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 import logging
 from io import StringIO
@@ -9,21 +12,25 @@ import math
 import os
 from pathlib import Path
 import struct
-from types import MappingProxyType
+from types import MappingProxyType, ModuleType
+from typing import TypedDict
 
 import crc
 from intelhex import IntelHex, IntelHexError
 
 from .const import SYSTEM_CHILD_ID
 from .message import Message
+from .sensor import Sensor
 
 FIRMWARE_BLOCK_SIZE = 16
 FIRMWARE_PAGE_SIZE = 128
-MAX_FIRMWARE_SIZE = (65535 * FIRMWARE_BLOCK_SIZE // FIRMWARE_PAGE_SIZE) * 128
+MAX_FIRMWARE_SIZE = (
+    65535 * FIRMWARE_BLOCK_SIZE // FIRMWARE_PAGE_SIZE * FIRMWARE_PAGE_SIZE
+)
 _LOGGER = logging.getLogger(__name__)
 
 
-def fw_hex_to_int(hex_str, words):
+def fw_hex_to_int(hex_str: str | bytes, words: int) -> tuple[int, ...]:
     """Unpack hex string into integers.
 
     Use little-endian and unsigned int format. Specify number of words to
@@ -35,7 +42,7 @@ def fw_hex_to_int(hex_str, words):
         raise ValueError("Invalid firmware payload") from exc
 
 
-def fw_int_to_hex(*args):
+def fw_int_to_hex(*args: int) -> str:
     """Pack integers into hex string.
 
     Use little-endian and unsigned int format.
@@ -43,13 +50,13 @@ def fw_int_to_hex(*args):
     return binascii.hexlify(struct.pack(f"<{len(args)}H", *args)).decode("utf-8")
 
 
-def compute_crc(data):
+def compute_crc(data: bytes | bytearray) -> int:
     """Compute CRC16 of data and return an int."""
     crc16 = crc.Calculator(crc.Crc16.MODBUS, optimized=True)
     return crc16.checksum(data)
 
 
-def load_fw(path):
+def load_fw(path: str | os.PathLike[str]) -> bytes | None:
     """Open firmware file and return a binary string."""
     fname = os.path.realpath(path)
     exists = os.path.isfile(fname)
@@ -66,18 +73,26 @@ def load_fw(path):
         return None
 
 
-def prepare_fw(bin_string):
+class _PreparedFirmware(TypedDict):
+    """Store the data and metadata of an image queued through update_fw."""
+
+    blocks: int
+    crc: int
+    data: bytes | bytearray
+
+
+def prepare_fw(bin_string: bytes | bytearray) -> _PreparedFirmware:
     """Check that firmware is valid and return dict with binary data."""
+    # Pad with erased flash bytes up to a 128-byte page boundary.
     bin_string += b"\xff" * (-len(bin_string) % FIRMWARE_PAGE_SIZE)
-    fware = {
+    return {
         "blocks": int(len(bin_string) / FIRMWARE_BLOCK_SIZE),
         "crc": compute_crc(bin_string),
         "data": bin_string,
     }
-    return fware
 
 
-def _uint16(value):
+def _uint16(value: object) -> None:
     """Reject values that cannot be represented by a protocol word."""
     if not isinstance(value, int) or isinstance(value, bool) or not 0 <= value <= 65535:
         raise ValueError("Firmware fields must be uint16 integers")
@@ -93,23 +108,23 @@ class FirmwareConfig:
     crc: int
     bootloader_version: int
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         """Validate all five protocol words."""
         for value in (*self.image_words, self.bootloader_version):
             _uint16(value)
 
     @property
-    def image_words(self):
+    def image_words(self) -> tuple[int, int, int, int]:
         """Return the four words identifying the running image."""
         return self.firmware_type, self.firmware_version, self.blocks, self.crc
 
     @property
-    def payload(self):
+    def payload(self) -> str:
         """Return the canonical five-word config request payload."""
         return fw_int_to_hex(*self.image_words, self.bootloader_version)
 
     @classmethod
-    def from_payload(cls, payload):
+    def from_payload(cls, payload: str) -> FirmwareConfig:
         """Parse exactly five little-endian uint16 words."""
         return cls(*fw_hex_to_int(payload, 5))
 
@@ -123,7 +138,7 @@ class FirmwareImage:
     data: bytes
     _crc: int = field(init=False, repr=False, compare=False)
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         """Validate and canonicalize bytes even when constructed directly."""
         _uint16(self.firmware_type)
         _uint16(self.firmware_version)
@@ -131,6 +146,7 @@ class FirmwareImage:
             raise ValueError("Firmware image must contain nonempty bytes")
         if len(self.data) > MAX_FIRMWARE_SIZE:
             raise ValueError("Firmware image exceeds the uint16 block count")
+        # An aligned image already ends at a page boundary and needs no padding.
         data = self.data + b"\xff" * (-len(self.data) % FIRMWARE_PAGE_SIZE)
         object.__setattr__(self, "data", data)
         object.__setattr__(self, "_crc", compute_crc(data))
@@ -146,21 +162,21 @@ class FirmwareImage:
         return self._crc
 
     @property
-    def image_words(self):
+    def image_words(self) -> tuple[int, int, int, int]:
         """Return the four words identifying this image."""
         return self.firmware_type, self.firmware_version, self.blocks, self.crc
 
     @classmethod
     def from_bytes(
         cls, data: bytes, firmware_type: int, firmware_version: int
-    ) -> "FirmwareImage":
+    ) -> FirmwareImage:
         """Import bytes for tests or storage without file I/O."""
         return cls(firmware_type, firmware_version, data)
 
     @classmethod
     def from_file(
-        cls, path, firmware_type: int, firmware_version: int
-    ) -> "FirmwareImage":
+        cls, path: str | os.PathLike[str], firmware_type: int, firmware_version: int
+    ) -> FirmwareImage:
         """Import binary or IntelHEX synchronously; use an executor if needed."""
         try:
             path = Path(path)
@@ -199,7 +215,7 @@ class FirmwareUpdateTimeout(FirmwareUpdateError):
     """An install exhausted its inactivity or confirmation deadline."""
 
 
-def _application_evidence(msg):
+def _application_evidence(msg: Message) -> bool:
     """Identify a validated non-echo application announcement."""
     const = msg.gateway.const
     internal = {
@@ -213,102 +229,123 @@ def _application_evidence(msg):
     )
 
 
-class FirmwareSession:
+class _FirmwareSession:
     """Serve one explicitly armed install, then require fresh application proof."""
 
     # pylint: disable=too-many-instance-attributes
 
     def __init__(
-        self, node_id, image, progress_callback, timeout, confirmation_timeout
-    ):
+        self,
+        node_id: int,
+        image: FirmwareImage,
+        progress_callback: Callable[[int], None] | None,
+        timeout: float,
+        confirmation_timeout: float,
+    ) -> None:
         """Arm the session before the gateway sends a single direct reboot."""
-        self.node_id = node_id
-        self.image = image
-        self.progress_callback = progress_callback
-        self.timeout = timeout
-        self.confirmation_timeout = confirmation_timeout
-        self.loop = asyncio.get_running_loop()
-        self.result = self.loop.create_future()
-        self.changed = asyncio.Event()
-        self.served = set()
-        self.reboot_sent = False
-        self.offered = False
-        self.initial_config = None
-        self.confirmed_config = None
-        self.probed_phases = set()
-        self.last_activity = self.loop.time()
-        self.deadline = self.last_activity + min(3600.0, timeout * (image.blocks + 1))
-        self.confirmation_deadline = None
-        self.percent = -1
+        self._node_id = node_id
+        self._image = image
+        self._progress_callback = progress_callback
+        self._timeout = timeout
+        self._confirmation_timeout = confirmation_timeout
+        self._loop = asyncio.get_running_loop()
+        self._result: asyncio.Future[FirmwareConfig] = self._loop.create_future()
+        self._changed = asyncio.Event()
+        self._served: set[int] = set()
+        self._reboot_sent = False
+        self._offered = False
+        self._initial_config: FirmwareConfig | None = None
+        self._confirmed_config: FirmwareConfig | None = None
+        self._probed_phases: set[str] = set()
+        self._last_activity = self._loop.time()
+        self._deadline = self._last_activity + min(3600.0, timeout * (image.blocks + 1))
+        self._confirmation_deadline: float | None = None
+        self._percent = -1
 
-    def fail(self, reason):
+    @property
+    def node_id(self) -> int:
+        """Return the node targeted by the session."""
+        return self._node_id
+
+    @property
+    def pending(self) -> bool:
+        """Return whether the installation is still awaiting an outcome."""
+        return not self._result.done()
+
+    def can_survive_disconnect(self) -> bool:
+        """Allow reconnect only during the initial or final reboot window."""
+        return self._reboot_sent and (
+            not self._offered or len(self._served) == self._image.blocks
+        )
+
+    def fail(self, reason: FirmwareUpdateError) -> None:
         """Terminate without offering or retrying another image."""
-        if not self.result.done():
-            self.result.set_exception(reason)
-            self.changed.set()
+        if not self._result.done():
+            self._result.set_exception(reason)
+            self._changed.set()
 
-    def _progress(self, percent):
-        if percent <= self.percent:
+    def _progress(self, percent: int) -> None:
+        if percent <= self._percent:
             return
-        self.percent = percent
-        if self.progress_callback is not None:
+        self._percent = percent
+        if self._progress_callback is not None:
             try:
-                self.progress_callback(percent)
+                self._progress_callback(percent)
             except Exception:  # pylint: disable=broad-except
                 _LOGGER.exception("Firmware progress callback failed")
 
-    def _touch(self):
-        self.last_activity = self.loop.time()
-        self.changed.set()
+    def _touch(self) -> None:
+        self._last_activity = self._loop.time()
+        self._changed.set()
 
-    def _expires_at(self):
-        if self.confirmation_deadline is not None:
-            return self.confirmation_deadline
-        return min(self.last_activity + self.timeout, self.deadline)
+    def _expires_at(self) -> float:
+        if self._confirmation_deadline is not None:
+            return self._confirmation_deadline
+        return min(self._last_activity + self._timeout, self._deadline)
 
-    def _is_active(self):
-        if self.result.done():
+    def _is_active(self) -> bool:
+        if self._result.done():
             return False
-        if self.loop.time() >= self._expires_at():
+        if self._loop.time() >= self._expires_at():
             self.fail(FirmwareUpdateTimeout("Firmware install timed out"))
             return False
         return True
 
-    def config(self, msg, config):
+    def config(self, msg: Message, config: FirmwareConfig) -> Message | None:
         """Offer once, or acknowledge the final image without a second install."""
         if not self._is_active():
             return None
-        retransmitted = not self.served and config == self.initial_config
-        if not self.offered:
-            if config.firmware_type != self.image.firmware_type:
+        retransmitted = not self._served and config == self._initial_config
+        if not self._offered:
+            if config.firmware_type != self._image.firmware_type:
                 self.fail(FirmwareUpdateError("Firmware type does not match target"))
                 return None
-            if config.image_words == self.image.image_words:
+            if config.image_words == self._image.image_words:
                 self.fail(FirmwareUpdateError("Requested image is already installed"))
                 return None
-            self.offered = True
-            self.initial_config = config
+            self._offered = True
+            self._initial_config = config
             self._progress(0)
         elif not retransmitted:
-            if len(self.served) != self.image.blocks:
+            if len(self._served) != self._image.blocks:
                 self.fail(
                     FirmwareUpdateError("Config received before complete transfer")
                 )
                 return None
-            if config.image_words != self.image.image_words:
+            if config.image_words != self._image.image_words:
                 self.fail(FirmwareUpdateError("Node reports a different running image"))
                 return None
-            self.confirmed_config = config
+            self._confirmed_config = config
         # Pre-block handshake duplicates reuse the offer without extending either
         # the inactivity or fixed transfer deadline.
         if not retransmitted:
             self._touch()
         return msg.copy(
             sub_type=msg.gateway.const.Stream.ST_FIRMWARE_CONFIG_RESPONSE,
-            payload=fw_int_to_hex(*self.image.image_words),
+            payload=fw_int_to_hex(*self._image.image_words),
         )
 
-    def block(self, msg):
+    def block(self, msg: Message) -> Message | None:
         """Serve exact requested blocks, allowing duplicates and descending order."""
         if not self._is_active():
             return None
@@ -318,45 +355,48 @@ class FirmwareSession:
             self.fail(FirmwareUpdateError(str(exc)))
             return None
         if (
-            not self.offered
+            not self._offered
             or (firmware_type, version)
-            != (self.image.firmware_type, self.image.firmware_version)
-            or index >= self.image.blocks
+            != (self._image.firmware_type, self._image.firmware_version)
+            or index >= self._image.blocks
         ):
             self.fail(FirmwareUpdateError("Invalid firmware block request"))
             return None
         start = index * FIRMWARE_BLOCK_SIZE
         payload = fw_int_to_hex(firmware_type, version, index)
-        payload += self.image.data[start : start + FIRMWARE_BLOCK_SIZE].hex()
-        self.served.add(index)
-        self._progress(min(99, len(self.served) * 100 // self.image.blocks))
-        if len(self.served) == self.image.blocks and self.confirmation_deadline is None:
-            self.confirmation_deadline = self.loop.time() + self.confirmation_timeout
+        payload += self._image.data[start : start + FIRMWARE_BLOCK_SIZE].hex()
+        self._served.add(index)
+        self._progress(min(99, len(self._served) * 100 // self._image.blocks))
+        if (
+            len(self._served) == self._image.blocks
+            and self._confirmation_deadline is None
+        ):
+            self._confirmation_deadline = self._loop.time() + self._confirmation_timeout
         self._touch()
         return msg.copy(
             sub_type=msg.gateway.const.Stream.ST_FIRMWARE_RESPONSE, payload=payload
         )
 
-    def application(self, msg):
+    def application(self, msg: Message) -> Message | None:
         """Accept application evidence only after a matching final config."""
         if (
             not self._is_active()
-            or not self.reboot_sent
-            or msg.node_id != self.node_id
+            or not self._reboot_sent
+            or msg.node_id != self._node_id
             or not _application_evidence(msg)
         ):
             return None
-        if self.confirmed_config is None:
-            if self.offered and len(self.served) != self.image.blocks:
+        if self._confirmed_config is None:
+            if self._offered and len(self._served) != self._image.blocks:
                 return None
             # Opening a USB serial port can discard the startup config while
             # later application announcements survive. Solicit it once per
             # reboot phase, without extending deadlines or restarting transfer.
-            phase = "confirmation" if self.offered else "discovery"
+            phase = "confirmation" if self._offered else "discovery"
             presentation = getattr(msg.gateway.const.Internal, "I_PRESENTATION", None)
-            if phase in self.probed_phases or presentation is None:
+            if phase in self._probed_phases or presentation is None:
                 return None
-            self.probed_phases.add(phase)
+            self._probed_phases.add(phase)
             return msg.copy(
                 child_id=SYSTEM_CHILD_ID,
                 type=msg.gateway.const.MessageType.internal,
@@ -364,57 +404,76 @@ class FirmwareSession:
                 ack=0,
                 payload="",
             )
-        self.result.set_result(self.confirmed_config)
+        self._result.set_result(self._confirmed_config)
         self._progress(100)
-        self.changed.set()
+        self._changed.set()
         return None
 
-    async def wait(self):
-        """Enforce inactivity, a bounded transfer, and a fixed proof deadline."""
+    async def run(
+        self, const: ModuleType, send: Callable[[str | None], None]
+    ) -> FirmwareConfig:
+        """Send the one reboot and await confirmed installation."""
         try:
-            while not self.result.done():
-                remaining = self._expires_at() - self.loop.time()
-                if remaining <= 0:
-                    raise FirmwareUpdateTimeout("Firmware install timed out")
-                self.changed.clear()
-                wakeup = self.loop.create_task(self.changed.wait())
-                try:
-                    # wait_for can swallow external cancellation when its child
-                    # finishes in the same tick on Python 3.10/3.11.
-                    done, _ = await asyncio.wait({wakeup}, timeout=remaining)
-                    if not done:
-                        raise FirmwareUpdateTimeout("Firmware install timed out")
-                finally:
-                    wakeup.cancel()
-                    await asyncio.gather(wakeup, return_exceptions=True)
-            return self.result.result()
+            send(
+                Message(
+                    node_id=self._node_id,
+                    child_id=SYSTEM_CHILD_ID,
+                    type=const.MessageType.internal,
+                    sub_type=const.Internal.I_REBOOT,
+                    ack=0,
+                    payload="",
+                ).encode()
+            )
+            self._reboot_sent = True
+            return await self._wait()
         finally:
-            if not self.result.done():
-                self.result.cancel()
-            elif not self.result.cancelled():
-                self.result.exception()
+            if not self._result.done():
+                self._result.cancel()
+            elif not self._result.cancelled():
+                self._result.exception()
+
+    async def _wait(self) -> FirmwareConfig:
+        """Enforce inactivity, a bounded transfer, and a fixed proof deadline."""
+        while not self._result.done():
+            remaining = self._expires_at() - self._loop.time()
+            if remaining <= 0:
+                raise FirmwareUpdateTimeout("Firmware install timed out")
+            self._changed.clear()
+            wakeup = self._loop.create_task(self._changed.wait())
+            try:
+                # wait_for can swallow external cancellation when its child
+                # finishes in the same tick on Python 3.10/3.11.
+                done, _ = await asyncio.wait({wakeup}, timeout=remaining)
+                if not done:
+                    raise FirmwareUpdateTimeout("Firmware install timed out")
+            finally:
+                wakeup.cancel()
+                await asyncio.gather(wakeup, return_exceptions=True)
+        return self._result.result()
 
 
 class OTAFirmware:
     """Organize OTAFirmware updates."""
 
-    def __init__(self, sensors, const):
+    def __init__(self, sensors: Mapping[int, Sensor], const: ModuleType) -> None:
         """Set up OTA firmware instance."""
         self._sensors = sensors
         self._const = const
-        self.firmware = {}
-        self.requested = {}
-        self.started = {}
-        self.unstarted = {}
-        self._served = {}
-        self._confirmed = set()
+        self.firmware: dict[tuple[int, int], _PreparedFirmware] = {}
+        self.requested: dict[int, tuple[int, int]] = {}
+        self.started: dict[int, tuple[int, int]] = {}
+        self.unstarted: dict[int, tuple[int, int]] = {}
+        self._served: dict[int, set[int]] = {}
+        self._confirmed: set[int] = set()
 
     @property
-    def active(self):
+    def active(self) -> bool:
         """Return whether a legacy install is queued or awaiting completion proof."""
         return bool(self.requested or self.unstarted or self.started)
 
-    def handle_message(self, msg, dispatch):
+    def handle_message(
+        self, msg: Message, dispatch: Callable[[Message], Message | None]
+    ) -> Message | None:
         """Dispatch a live message and advance any queued firmware update."""
         sensor = self._sensors.get(msg.node_id)
         if (
@@ -443,7 +502,7 @@ class OTAFirmware:
             )
         return reply
 
-    def application(self, msg):
+    def application(self, msg: Message) -> None:
         """Release a completed legacy install after fresh application evidence."""
         if msg.node_id not in self._confirmed or not _application_evidence(msg):
             return
@@ -454,7 +513,9 @@ class OTAFirmware:
         if sensor is not None:
             sensor.reboot = False
 
-    def _confirm_config(self, node_id, image_words):
+    def _confirm_config(
+        self, node_id: int, image_words: tuple[int, int, int, int]
+    ) -> bool:
         self._confirmed.discard(node_id)
         fware = self.firmware.get(self.started[node_id])
         if fware is None or len(self._served.get(node_id, ())) != fware["blocks"]:
@@ -465,7 +526,13 @@ class OTAFirmware:
         self._confirmed.add(node_id)
         return True
 
-    def _get_fw(self, msg, updates, req_fw_type=None, req_fw_ver=None):
+    def _get_fw(
+        self,
+        msg: Message,
+        updates: dict[int, tuple[int, int]] | tuple[dict[int, tuple[int, int]], ...],
+        req_fw_type: int | None = None,
+        req_fw_ver: int | None = None,
+    ) -> tuple[int, int, _PreparedFirmware] | None:
         """Get firmware type, version and a dict holding binary data."""
         fw_type = None
         fw_ver = None
@@ -479,19 +546,19 @@ class OTAFirmware:
                 break
         if fw_type is None or fw_ver is None:
             _LOGGER.debug("Node %s is not set for firmware update", msg.node_id)
-            return None, None, None
+            return None
         if req_fw_type is not None and req_fw_ver is not None:
             if (req_fw_type, req_fw_ver) != (fw_type, fw_ver):
-                return None, None, None
+                return None
         fware = self.firmware.get((fw_type, fw_ver))
         if fware is None:
             _LOGGER.debug(
                 "No firmware of type %s and version %s found", fw_type, fw_ver
             )
-            return None, None, None
+            return None
         return fw_type, fw_ver, fware
 
-    def respond_fw(self, msg):
+    def respond_fw(self, msg: Message) -> Message | None:
         """Respond to a firmware request."""
         if msg.ack:
             return None
@@ -506,10 +573,13 @@ class OTAFirmware:
             req_fw_ver,
             req_blk,
         )
-        fw_type, fw_ver, fware = self._get_fw(
+        firmware = self._get_fw(
             msg, (self.unstarted, self.started), req_fw_type, req_fw_ver
         )
-        if fware is None or req_blk >= fware["blocks"]:
+        if firmware is None:
+            return None
+        fw_type, fw_ver, fware = firmware
+        if req_blk >= fware["blocks"]:
             return None
         self._served.setdefault(msg.node_id, set()).add(req_blk)
         blk_data = fware["data"][
@@ -522,7 +592,7 @@ class OTAFirmware:
         msg.payload = msg.payload + binascii.hexlify(blk_data).decode("utf-8")
         return msg
 
-    def respond_fw_config(self, msg):
+    def respond_fw_config(self, msg: Message) -> Message | None:
         """Respond to a firmware config request."""
         if msg.ack:
             return None
@@ -550,9 +620,10 @@ class OTAFirmware:
                 sub_type=self._const.Stream.ST_FIRMWARE_CONFIG_RESPONSE,
                 payload=fw_int_to_hex(*image_words),
             )
-        fw_type, fw_ver, fware = self._get_fw(msg, (self.requested, self.unstarted))
-        if fware is None:
+        firmware = self._get_fw(msg, (self.requested, self.unstarted))
+        if firmware is None:
             return None
+        fw_type, fw_ver, fware = firmware
         if fw_type != req_fw_type:
             _LOGGER.warning(
                 "Firmware type %s of update is not identical to existing "
@@ -574,7 +645,13 @@ class OTAFirmware:
         msg.payload = fw_int_to_hex(fw_type, fw_ver, fware["blocks"], fware["crc"])
         return msg
 
-    def make_update(self, nids, fw_type, fw_ver, fw_bin=None):
+    def make_update(
+        self,
+        nids: int | list[int],
+        fw_type: int | str,
+        fw_ver: int | str,
+        fw_bin: bytes | bytearray | None = None,
+    ) -> None:
         """Start firmware update process for one or more node_id."""
         try:
             fw_type, fw_ver = int(fw_type), int(fw_ver)
@@ -611,37 +688,37 @@ class OTAFirmware:
 class AsyncOTAFirmware(OTAFirmware):
     """Own both firmware update workflows for an asynchronous gateway."""
 
-    def __init__(self, sensors, const):
+    def __init__(self, sensors: Mapping[int, Sensor], const: ModuleType) -> None:
         """Set up asynchronous discovery and session state."""
         super().__init__(sensors, const)
-        self._firmware_configs = {}
-        self.session = None
+        self._firmware_configs: dict[int, FirmwareConfig] = {}
+        self._session: _FirmwareSession | None = None
         self._legacy_firmware_imports = 0
 
     @property
-    def firmware_configs(self):
+    def firmware_configs(self) -> Mapping[int, FirmwareConfig]:
         """Return validated node configs, including nodes not yet presented."""
         return MappingProxyType(self._firmware_configs)
 
-    def can_request_presentation(self, sensorid):
+    def can_request_presentation(self, sensorid: int) -> bool:
         """Defer normal discovery for the target during an install."""
-        session = self.session
+        session = self._session
         return session is None or session.node_id != sensorid
 
-    def connection_lost(self, *, recoverable):
+    def connection_lost(self, *, recoverable: bool) -> bool:
         """End interrupted transfers and tolerate expected reboot disconnects."""
-        session = self.session
+        session = self._session
         if session is not None and (
-            not recoverable
-            or not session.reboot_sent
-            or (session.offered and len(session.served) != session.image.blocks)
+            not recoverable or not session.can_survive_disconnect()
         ):
             session.fail(FirmwareUpdateError("Gateway disconnected"))
-            self.session = None
+            self._session = None
             return False
-        return session is not None and not session.result.done()
+        return session is not None and session.pending
 
-    def _handle_firmware_config(self, msg, session):
+    def _handle_firmware_config(
+        self, msg: Message, session: _FirmwareSession | None
+    ) -> Message | None:
         try:
             config = FirmwareConfig.from_payload(msg.payload)
         except ValueError:
@@ -669,7 +746,9 @@ class AsyncOTAFirmware(OTAFirmware):
         msg.gateway.alert(msg)
         return reply
 
-    def handle_message(self, msg, dispatch):
+    def handle_message(
+        self, msg: Message, dispatch: Callable[[Message], Message | None]
+    ) -> Message | None:
         """Handle firmware requests even from nodes still in the bootloader."""
         stream = self._const.Stream
         if msg.type != self._const.MessageType.stream or msg.sub_type not in (
@@ -677,10 +756,10 @@ class AsyncOTAFirmware(OTAFirmware):
             stream.ST_FIRMWARE_REQUEST,
         ):
             reply = super().handle_message(msg, dispatch)
-            if self.session is not None and (probe := self.session.application(msg)):
+            if self._session is not None and (probe := self._session.application(msg)):
                 msg.gateway.send(probe.encode())
             return reply
-        session = self.session
+        session = self._session
         if msg.ack or not 1 <= msg.node_id <= self._const.MAX_NODE_ID:
             return None
         if msg.sub_type == stream.ST_FIRMWARE_CONFIG_REQUEST:
@@ -699,10 +778,10 @@ class AsyncOTAFirmware(OTAFirmware):
         node_id: int,
         image: FirmwareImage,
         *,
-        send,
-        progress_callback,
-        timeout,
-        confirmation_timeout,
+        send: Callable[[str | None], None],
+        progress_callback: Callable[[int], None] | None,
+        timeout: float,
+        confirmation_timeout: float,
     ) -> FirmwareConfig:
         """Reserve the gateway, send a reboot and await installation proof."""
         if (
@@ -723,40 +802,31 @@ class AsyncOTAFirmware(OTAFirmware):
         if progress_callback is not None and not callable(progress_callback):
             raise ValueError("progress_callback must be callable")
         if (
-            self.session is not None
+            self._session is not None
             or self._legacy_firmware_imports
             or self.active
             or any(sensor.reboot for sensor in self._sensors.values())
         ):
             raise FirmwareUpdateBusy("Gateway has an active or legacy firmware install")
-        session = FirmwareSession(
+        session = _FirmwareSession(
             node_id, image, progress_callback, timeout, confirmation_timeout
         )
-        self.session = session
+        self._session = session
         try:
-            send(
-                Message(
-                    node_id=node_id,
-                    child_id=SYSTEM_CHILD_ID,
-                    type=self._const.MessageType.internal,
-                    sub_type=self._const.Internal.I_REBOOT,
-                    ack=0,
-                    payload="",
-                ).encode()
-            )
-            session.reboot_sent = True
-            return await session.wait()
+            return await session.run(self._const, send)
         finally:
-            if self.session is session:
-                self.session = None
-            if not session.result.done():
-                session.result.cancel()
-            elif not session.result.cancelled():
-                session.result.exception()
+            if self._session is session:
+                self._session = None
 
-    async def update_fw(self, nids, fw_type, fw_ver, fw_path=None):
+    async def update_fw(
+        self,
+        nids: int | list[int],
+        fw_type: int | str,
+        fw_ver: int | str,
+        fw_path: str | os.PathLike[str] | None = None,
+    ) -> None:
         """Queue a firmware update without overlapping an explicit install."""
-        if self.session is not None:
+        if self._session is not None:
             raise FirmwareUpdateBusy("Gateway has an active native firmware install")
         self._legacy_firmware_imports += 1
         try:

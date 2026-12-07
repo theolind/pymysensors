@@ -1,13 +1,24 @@
 """Test the gateway transport."""
 
 import asyncio
+from collections.abc import Callable
 from unittest import mock
 
 import pytest
 
-from mysensors import Gateway
+from mysensors import BaseAsyncGateway, Gateway
+from mysensors.ota import FirmwareUpdateError
 from mysensors.task import SyncTasks
 from mysensors.transport import AsyncTransport, BaseMySensorsProtocol, Transport
+from tests.ota_fixtures import (
+    CURRENT_CONFIG,
+    FINAL_CONFIG,
+    IMAGE,
+    REBOOT,
+    InstallStarter,
+    line,
+    words,
+)
 
 # pylint: disable=redefined-outer-name
 
@@ -164,7 +175,11 @@ def test_send_error(gateway, connection_transport, reconnect_callback):
     assert reconnect_callback.call_count == 1
 
 
-def test_connection_lost_handlers(gateway, connection_transport, reconnect_callback):
+def test_connection_lost_handlers(
+    gateway: Gateway,
+    connection_transport: mock.MagicMock,
+    reconnect_callback: mock.MagicMock,
+) -> None:
     """Call every registered handler even when the first requests reconnect."""
     handlers = [mock.Mock(return_value=True), mock.Mock(return_value=False)]
     for handler in handlers:
@@ -191,7 +206,7 @@ def test_connection_lost_handlers(gateway, connection_transport, reconnect_callb
 
 
 @pytest.mark.asyncio
-async def test_async_reconnect_is_scheduled_once(gateway):
+async def test_async_reconnect_is_scheduled_once(gateway: Gateway) -> None:
     """Avoid parallel connections when close and a write failure both reconnect."""
     connect = mock.AsyncMock()
     transport = AsyncTransport(gateway, connect)
@@ -208,7 +223,7 @@ async def test_async_reconnect_is_scheduled_once(gateway):
 
 
 @pytest.mark.asyncio
-async def test_explicit_disconnect_does_not_reconnect(gateway):
+async def test_explicit_disconnect_does_not_reconnect(gateway: Gateway) -> None:
     """Report a deferred protocol close as an explicit disconnect only once."""
     connect = mock.AsyncMock()
     transport = AsyncTransport(gateway, connect)
@@ -231,7 +246,7 @@ async def test_explicit_disconnect_does_not_reconnect(gateway):
 
 
 @pytest.mark.asyncio
-async def test_reconnect_after_replacement_connection_is_lost(gateway):
+async def test_reconnect_after_replacement_connection_is_lost(gateway: Gateway) -> None:
     """A replacement connection can fail before its connect coroutine returns."""
     connection = mock.Mock()
     connect = mock.AsyncMock()
@@ -239,7 +254,7 @@ async def test_reconnect_after_replacement_connection_is_lost(gateway):
     gateway.tasks.transport = transport
     protocol = transport.protocol
 
-    async def connect_then_lose_first_replacement(_):
+    async def connect_then_lose_first_replacement(_: AsyncTransport) -> None:
         """Close the first new connection during the connection attempt."""
         protocol.connection_made(connection)
         if connect.await_count == 1:
@@ -256,3 +271,92 @@ async def test_reconnect_after_replacement_connection_is_lost(gateway):
 
     assert connect.await_count == 2
     assert protocol.transport is connection
+
+
+@pytest.mark.asyncio
+async def test_reboot_window_disconnects(
+    ota_arm: InstallStarter,
+    ota_connection: mock.Mock,
+    ota_gateway: BaseAsyncGateway,
+    ota_offer: Callable[[], None],
+    ota_receive: Callable[[str], None],
+    ota_transfer: Callable[[], None],
+    ota_writes: list[bytes],
+) -> None:
+    """Preserve the bounded session across both expected USB resets."""
+    task = await ota_arm()
+    ota_gateway.tasks.transport.protocol.connection_lost(None)
+    # Unrelated outgoing traffic is dropped during expected re-enumeration.
+    ota_gateway.send("32;255;3;0;18;\n")
+    await asyncio.sleep(0)
+    # Clean connection loss also reconnects during the expected reboot.
+    assert ota_gateway.tasks.transport.protocol.transport is ota_connection
+    ota_offer()
+    ota_transfer()
+    ota_gateway.tasks.transport.protocol.connection_lost(OSError("USB re-enumeration"))
+    ota_gateway.send("32;255;3;0;18;\n")
+    await asyncio.sleep(0)
+    ota_receive(line(0, FINAL_CONFIG.payload))
+    ota_receive(line(17, "2.3.2", kind=0))
+    assert await task == FINAL_CONFIG
+    assert ota_writes.count(REBOOT) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("phase", ("config", "transfer", "confirm"))
+async def test_midtransfer_disconnect_and_stop(
+    phase: str,
+    ota_arm: InstallStarter,
+    ota_gateway: BaseAsyncGateway,
+    ota_offer: Callable[[], None],
+    ota_receive: Callable[[str], None],
+    ota_transfer: Callable[[], None],
+    ota_writes: list[bytes],
+) -> None:
+    """Transfer disconnect and explicit stop remain terminal in every phase."""
+    task = await ota_arm()
+    if phase != "config":
+        ota_offer()
+    if phase == "confirm":
+        ota_transfer()
+    if phase == "transfer":
+        ota_gateway.tasks.transport.protocol.connection_lost(None)
+    else:
+        await ota_gateway.stop()
+    with pytest.raises(FirmwareUpdateError):
+        await task
+    ota_gateway.tasks.transport = AsyncTransport(
+        ota_gateway,
+        ota_gateway.tasks.transport._connect,  # pylint: disable=protected-access
+    )
+    await ota_gateway.start()
+    before = len(ota_writes)
+    ota_receive(line(2, words(42, 9, 0)))
+    assert len(ota_writes) == before
+
+
+@pytest.mark.asyncio
+async def test_install_without_connected_transport(
+    ota_gateway: BaseAsyncGateway,
+    ota_receive: Callable[[str], None],
+    ota_writes: list[bytes],
+) -> None:
+    """Reject a reboot that cannot be written; reconnect must not replay it."""
+    ota_gateway.tasks.transport.protocol.transport = None
+    with pytest.raises(FirmwareUpdateError):
+        await ota_gateway.install_firmware(31, IMAGE)
+    assert not ota_writes
+    await ota_gateway.tasks.transport.connect()
+    ota_receive(line(0, CURRENT_CONFIG.payload))
+    assert ota_writes == [line(1, words(*CURRENT_CONFIG.image_words).lower()).encode()]
+
+
+@pytest.mark.asyncio
+async def test_send_error_clears_session(
+    ota_connection: mock.Mock, ota_gateway: BaseAsyncGateway
+) -> None:
+    """A failed initial write cannot turn into a later replayed install."""
+    ota_connection.write.side_effect = OSError("transport write failed")
+    with pytest.raises(FirmwareUpdateError):
+        await ota_gateway.install_firmware(31, IMAGE)
+    assert not ota_gateway.tasks.ota.requested

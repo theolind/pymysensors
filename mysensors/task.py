@@ -23,7 +23,7 @@ class Tasks:
     The transport attribute should hold an instance of the Transport class.
     """
 
-    _ota_class = OTAFirmware
+    _ota_class: type[OTAFirmware] = OTAFirmware
 
     def __init__(self, const, persistence, persistence_file, sensors, transport):
         """Set up Tasks."""

@@ -1,6 +1,7 @@
 """Implement an MQTT gateway."""
 
 import logging
+from types import ModuleType
 
 from mysensors import BaseAsyncGateway, BaseSyncGateway, Gateway, Message
 from .const import SYSTEM_CHILD_ID
@@ -10,7 +11,7 @@ from .transport import Transport
 _LOGGER = logging.getLogger(__name__)
 
 
-def _is_firmware_stream(msg, const):
+def _is_firmware_stream(msg: Message, const: ModuleType) -> bool:
     return msg.type == const.MessageType.stream and msg.sub_type in (
         const.Stream.ST_FIRMWARE_CONFIG_REQUEST,
         const.Stream.ST_FIRMWARE_CONFIG_RESPONSE,
@@ -29,7 +30,7 @@ class BaseMQTTGateway(Gateway):
             self.handlers, self._handle_presentation
         )
 
-    def init_topics(self):
+    def init_topics(self) -> None:
         """Set up initial subscription of mysensors topics."""
         _LOGGER.info("Setting up initial MQTT topic subscription")
         init_topics = [
@@ -72,11 +73,11 @@ class BaseMQTTGateway(Gateway):
         topics.append(f"/{msg.node_id}/+/{int(self.const.MessageType.stream)}/+/+")
         self.tasks.transport.handle_subscription(topics)
 
-    def handle_cached_message(self, data):
+    def handle_cached_message(self, data: str) -> str | None:
         """Process MQTT data that the broker has not identified as live."""
         return self._process_message(data, self._handle_cached_message)
 
-    def _handle_cached_message(self, msg):
+    def _handle_cached_message(self, msg: Message) -> Message | None:
         # Cached sensor state is useful, but cannot advance a firmware update.
         if _is_firmware_stream(msg, self.const):
             return None
@@ -170,7 +171,7 @@ class AsyncMQTTGateway(BaseAsyncGateway, BaseMQTTGateway):
         )
         super().__init__(transport, **kwargs)
 
-    def init_topics(self):
+    def init_topics(self) -> None:
         """Subscribe to firmware announcements before a node presents itself."""
         super().init_topics()
         stream = int(self.const.MessageType.stream)
@@ -206,7 +207,7 @@ class MQTTTransport(Transport):
         # prefix/node/child/type/ack/subtype : payload
         self.gateway = gateway
 
-    def disconnect(self):
+    def disconnect(self) -> None:
         """Disconnect from the transport.
 
         The MQTT gateway doesn't need to disconnect.
@@ -230,7 +231,9 @@ class MQTTTransport(Transport):
             except Exception as exception:  # pylint: disable=broad-except
                 _LOGGER.exception("Subscribe to %s failed: %s", topic, exception)
 
-    def recv(self, topic, payload, qos, retain=None):
+    def recv(
+        self, topic: str, payload: object, qos: int | None, retain: bool | None = None
+    ) -> None:
         """Receive a MQTT message.
 
         Call this method when a message is received from the MQTT broker.
@@ -247,7 +250,7 @@ class MQTTTransport(Transport):
         )
         self.gateway.tasks.add_job(dispatch, data)
 
-    def send(self, message):
+    def send(self, message: str | None) -> None:
         """Publish a command string to the gateway via MQTT."""
         if not message:
             return

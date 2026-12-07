@@ -1,10 +1,14 @@
 """Start a mqtt gateway."""
 
+from __future__ import annotations
+
 import asyncio
+from collections.abc import Callable
 from contextlib import contextmanager
 import logging
 import socket
 import sys
+from typing import TYPE_CHECKING
 
 import click
 
@@ -15,6 +19,9 @@ from mysensors.cli.helper import (
     run_gateway,
 )
 from mysensors.gateway_mqtt import AsyncMQTTGateway, MQTTGateway
+
+if TYPE_CHECKING:
+    import paho.mqtt.client as mqtt
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -142,12 +149,16 @@ class BaseMQTTClient:
         """Publish an MQTT message."""
         self._client.publish(topic, payload, qos, retain)
 
-    def subscribe(self, topic, callback, qos):
+    def subscribe(
+        self, topic: str, callback: Callable[[str, str, int, bool], None], qos: int
+    ) -> None:
         """Subscribe to an MQTT topic."""
         if topic in self.topics:
             return
 
-        def message_callback(mqttc, userdata, msg):
+        def message_callback(
+            mqttc: mqtt.Client, userdata: object, msg: mqtt.MQTTMessage
+        ) -> None:
             """Handle received message."""
             # pylint: disable=unused-argument
             callback(msg.topic, msg.payload.decode("utf-8"), msg.qos, msg.retain)

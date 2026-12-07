@@ -1,13 +1,19 @@
 """Test mysensors MQTT gateway with unittest."""
 
+import asyncio
+from collections.abc import AsyncIterator
 import logging
 import time
 from unittest import mock
 
 import pytest
+import pytest_asyncio
 
-from mysensors.gateway_mqtt import MQTTGateway
+from mysensors.cli.gateway_mqtt import BaseMQTTClient
+from mysensors.gateway_mqtt import AsyncMQTTGateway, MQTTGateway
+from mysensors.ota import FirmwareImage
 from mysensors.sensor import Sensor
+from tests.ota_fixtures import words
 
 # pylint: disable=redefined-outer-name
 
@@ -236,3 +242,242 @@ def test_get_gateway_id(mock_pub, mock_sub):
     )
     gateway_id = gateway.get_gateway_id()
     assert gateway_id == "test/test-in"
+
+
+@pytest_asyncio.fixture
+async def async_mqtt(
+    mock_pub: mock.Mock, mock_sub: mock.Mock, mqtt_event: mock.Mock
+) -> AsyncIterator[tuple[AsyncMQTTGateway, mock.Mock, mock.Mock]]:
+    """Connect an async MQTT gateway to mock broker callbacks."""
+    gateway = AsyncMQTTGateway(
+        mock_pub, mock_sub, event_callback=mqtt_event, protocol_version="2.3"
+    )
+    await gateway.start()
+    try:
+        yield gateway, mock_pub, mock_sub
+    finally:
+        await gateway.stop()
+
+
+@pytest.fixture
+def mqtt_event() -> mock.Mock:
+    """Record MQTT gateway events."""
+    return mock.Mock()
+
+
+@pytest.mark.asyncio
+async def test_mqtt_pipeline_nonretained(
+    async_mqtt: tuple[AsyncMQTTGateway, mock.Mock, mock.Mock],
+) -> None:
+    """Subscribe before presentation and send OTA replies without retention."""
+    gateway, publish, subscribe = async_mqtt
+    image = FirmwareImage.from_bytes(bytes(range(129)), 42, 9)
+    receive = gateway.tasks.transport.recv
+    subscribe.assert_any_call("/+/255/4/+/+", receive, 0)
+    task = asyncio.create_task(gateway.install_firmware(31, image))
+    await asyncio.sleep(0)
+    try:
+        publish.assert_called_with("/31/255/3/0/13", "", 0, False)
+        receive("/31/255/4/0/0", words(42, 8, 8, 1, 3), 0, False)
+        for index in range(image.blocks):
+            receive("/31/255/4/0/2", words(42, 9, index), 0, False)
+        receive("/31/255/4/0/0", words(*image.image_words, 3), 0, False)
+        assert not task.done()
+        receive("/31/255/0/0/17", "2.3.2", 0, False)
+        assert (await task).image_words == image.image_words
+        assert all(call.args[-1] is False for call in publish.call_args_list)
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("provenance", [None, True])
+@pytest.mark.parametrize(
+    "topic,payload",
+    [
+        ("/31/255/0/0/17", "2.3.2"),
+        ("/31/255/3/0/11", "app"),
+        ("/31/255/3/0/12", "v9"),
+        ("/31/255/3/0/22", "10"),
+    ],
+)
+async def test_mqtt_requires_explicit_freshness(
+    async_mqtt: tuple[AsyncMQTTGateway, mock.Mock, mock.Mock],
+    mqtt_event: mock.Mock,
+    provenance: bool | None,
+    topic: str,
+    payload: str,
+) -> None:
+    """Only explicit non-retained messages may advance a native MQTT session."""
+    gateway, publish, subscribe = async_mqtt
+    receive = subscribe.call_args_list[0].args[1]
+    image = FirmwareImage.from_bytes(b"test", 42, 9)
+    progress = []
+    task = asyncio.create_task(
+        gateway.install_firmware(
+            31, image, progress_callback=progress.append, timeout=0.5
+        )
+    )
+    await asyncio.sleep(0)
+    try:
+        config = words(42, 8, 8, 123, 3)
+        # The preexisting three-argument adapter has unknown provenance.
+        receive("/31/255/4/0/0", config, 0)
+        receive("/31/255/4/0/0", config, 0, provenance)
+        receive("/31/255/4/0/2", words(42, 9, 0), 0, provenance)
+        # Cached application traffic must not trigger the OTA presentation probe.
+        receive("/31/255/3/0/11", "cached sketch", 0, provenance)
+        assert publish.call_count == 1
+        assert not gateway.firmware_configs
+        assert not progress
+        receive("/31/255/4/0/0", config, 0, False)
+        assert publish.call_count == 2
+        receive("/31/255/4/0/2", words(42, 9, 0), 0, provenance)
+        assert publish.call_count == 2
+        for index in range(image.blocks):
+            receive("/31/255/4/0/2", words(42, 9, index), 0, False)
+        final = words(*image.image_words, 3)
+        receive("/31/255/4/0/0", final, 0, provenance)
+        # Only the reboot, offer and individual block responses were published.
+        assert publish.call_count == 2 + image.blocks
+        assert gateway.firmware_configs[31].firmware_version == 8
+        # Fresh app data still cannot prove a retained/unknown final config.
+        receive("/31/255/0/0/17", "2.3.2", 0, False)
+        await asyncio.sleep(0)
+        assert not task.done()
+        assert 100 not in progress
+        receive("/31/255/4/0/0", final, 0, False)
+        # Stale metadata cannot overwrite the live final config or revoke it.
+        receive("/31/255/4/0/0", config, 0, provenance)
+        assert gateway.firmware_configs[31].firmware_version == 9
+        mqtt_event.reset_mock()
+        receive(topic, payload, 0, provenance)
+        await asyncio.sleep(0)
+        mqtt_event.assert_called_once()
+        assert not hasattr(mqtt_event.call_args.args[0], "retained")
+        assert not task.done()
+        assert 100 not in progress
+        receive(topic, payload, 0, False)
+        assert (await task).image_words == image.image_words
+        assert progress[-1] == 100
+        assert not hasattr(mqtt_event.call_args.args[0], "retained")
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+def test_cli_preserves_broker_retain() -> None:
+    """The bundled MQTT adapter forwards the actual broker provenance flag."""
+    with mock.patch("paho.mqtt.client.Client") as client_type:
+        client = BaseMQTTClient("localhost")
+        receive = mock.Mock()
+        client.subscribe("/+/255/4/+/+", receive, 0)
+        on_message = client_type.return_value.message_callback_add.call_args.args[1]
+        for retained in (True, False):
+            message = mock.Mock(
+                topic="/31/255/4/0/0", payload=b"payload", qos=0, retain=retained
+            )
+            on_message(None, None, message)
+            receive.assert_called_with(message.topic, "payload", 0, retained)
+
+
+@pytest.mark.parametrize("gateway_type", [MQTTGateway, AsyncMQTTGateway])
+@pytest.mark.parametrize("retain", [True, None])
+def test_legacy_mqtt_requires_explicit_freshness(
+    gateway_type: type[MQTTGateway] | type[AsyncMQTTGateway], retain: bool | None
+) -> None:
+    """The broker's cached firmware config or app traffic cannot release ownership."""
+    publish, subscribe, event = mock.Mock(), mock.Mock(), mock.Mock()
+    gateway = gateway_type(
+        publish, subscribe, event_callback=event, protocol_version="2.3"
+    )
+    gateway.add_sensor(32)
+    image = FirmwareImage.from_bytes(b"test", 42, 9)
+    ota = gateway.tasks.ota
+    ota.make_update(32, 42, 9, image.data)
+    config = words(42, 8, 8, 123, 3)
+    final = words(*image.image_words, 3)
+
+    def receive(topic: str, payload: str, retain: bool | None = False) -> None:
+        """Drain sync jobs without starting the background polling thread."""
+        gateway.tasks.transport.recv(topic, payload, 0, retain)
+        if gateway_type is MQTTGateway:
+            gateway.send(gateway.tasks.run_job())
+
+    receive("/32/255/4/0/0", config, retain)
+    assert 32 in ota.requested
+    publish.assert_not_called()
+    receive("/32/255/4/0/0", config)
+    for index in range(image.blocks):
+        receive("/32/255/4/0/2", words(42, 9, index))
+    before = publish.call_count
+    receive("/32/255/4/0/0", final, retain)
+    assert publish.call_count == before
+    receive("/32/255/3/0/11", "old sketch")
+    assert ota.active
+    receive("/32/255/4/0/0", final)
+    publish.assert_called_with("/32/255/4/0/1", final[:16].lower(), 0, False)
+    receive("/32/255/3/0/11", "cached sketch", retain)
+    assert event.call_args.args[0].payload == "cached sketch"
+    assert not hasattr(event.call_args.args[0], "retained")
+    assert ota.active
+    receive("/32/255/3/0/11", "running sketch")
+    assert not ota.active
+
+
+@pytest.mark.parametrize("gateway_type", [MQTTGateway, AsyncMQTTGateway])
+@pytest.mark.parametrize("retain", [True, None])
+def test_mqtt_cached_sensor_state_does_not_trigger_or_clear_reboot(
+    gateway_type: type[MQTTGateway] | type[AsyncMQTTGateway], retain: bool | None
+) -> None:
+    """Keep normal sensor state and wait for a live set before rebooting."""
+    publish = mock.Mock()
+    gateway = gateway_type(publish, mock.Mock(), protocol_version="2.3")
+    gateway.logic("32;255;0;0;17;2.3.2\n")
+    gateway.logic("32;1;0;0;7;Humidity sensor")
+    gateway.tasks.ota.make_update(32, 42, 9, b"firmware")
+
+    def receive(topic: str, payload: str, retain: bool | None) -> None:
+        """Dispatch the MQTT message immediately in both gateway modes."""
+        gateway.tasks.transport.recv(topic, payload, 0, retain)
+        if gateway_type is MQTTGateway:
+            gateway.send(gateway.tasks.run_job())
+
+    receive("/32/255/0/0/17", "2.3.1", retain)
+    receive("/32/1/1/0/1", "48", retain)
+    sensor = gateway.sensors[32]
+    assert sensor.protocol_version == "2.3.1"
+    assert sensor.children[1].values[gateway.const.SetReq.V_HUM] == "48"
+    publish.assert_not_called()
+    assert sensor.reboot
+    receive("/32/1/1/0/1", "49", False)
+    publish.assert_called_once_with("/32/255/3/0/13", "", 0, False)
+
+
+@pytest.mark.parametrize("gateway_type", [MQTTGateway, AsyncMQTTGateway])
+@pytest.mark.parametrize(
+    "kind,subtype,expected_retain",
+    [
+        (4, 0, False),
+        (4, 1, False),
+        (4, 2, False),
+        (4, 3, False),
+        (3, 13, False),
+        (4, 4, True),
+        (3, 11, True),
+    ],
+)
+def test_mqtt_firmware_commands_are_not_retained(
+    gateway_type: type[MQTTGateway] | type[AsyncMQTTGateway],
+    kind: int,
+    subtype: int,
+    expected_retain: bool,
+) -> None:
+    """Keep the configured retain flag for ordinary messages in either gateway."""
+    publish = mock.Mock()
+    gateway = gateway_type(publish, mock.Mock(), protocol_version="2.3", retain=True)
+    gateway.send(f"31;255;{kind};0;{subtype};\n")
+    publish.assert_called_once_with(
+        f"/31/255/{kind}/0/{subtype}", "", 0, expected_retain
+    )
