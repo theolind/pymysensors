@@ -7,7 +7,7 @@ import threading
 import time
 from timeit import default_timer as timer
 
-from .ota import OTAFirmware, load_fw
+from .ota import AsyncOTAFirmware, OTAFirmware, load_fw
 from .persistence import Persistence
 
 _LOGGER = logging.getLogger(__name__)
@@ -23,10 +23,12 @@ class Tasks:
     The transport attribute should hold an instance of the Transport class.
     """
 
+    _ota_class: type[OTAFirmware] = OTAFirmware
+
     def __init__(self, const, persistence, persistence_file, sensors, transport):
         """Set up Tasks."""
         self.queue = deque()
-        self.ota = OTAFirmware(sensors, const)
+        self.ota = self._ota_class(sensors, const)
         if persistence:
             self.persistence = Persistence(
                 sensors, self._schedule_factory, persistence_file=persistence_file
@@ -146,6 +148,8 @@ class SyncTasks(Tasks):
 class AsyncTasks(Tasks):
     """Async version of tasks class."""
 
+    _ota_class = AsyncOTAFirmware
+
     def __init__(self, *args, **kwargs):
         """Set up Tasks."""
         super().__init__(*args, **kwargs)
@@ -217,13 +221,3 @@ class AsyncTasks(Tasks):
         loop = asyncio.get_running_loop()
         await loop.run_in_executor(None, self.persistence.safe_load_sensors)
         await self.persistence.schedule_save_sensors()
-
-    async def update_fw(self, nids, fw_type, fw_ver, fw_path=None):
-        """Start update firmware of all node_ids in nids in executor."""
-        fw_bin = None
-        if fw_path:
-            loop = asyncio.get_running_loop()
-            fw_bin = await loop.run_in_executor(None, load_fw, fw_path)
-            if not fw_bin:
-                return
-        self.ota.make_update(nids, fw_type, fw_ver, fw_bin)

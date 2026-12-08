@@ -127,14 +127,14 @@ class AsyncTCPGateway(BaseAsyncGateway, BaseTCPGateway):
         transport = AsyncTransport(self, async_connect, protocol=protocol, **kwargs)
         super().__init__(transport, *args, **kwargs)
 
-    def check_connection(self):
+    def check_connection(self) -> None:
         """Check if connection is alive every reconnect_timeout seconds."""
         try:
             super().check_connection()
         except OSError as exc:
             _LOGGER.error(exc)
-            self.tasks.transport.protocol.transport.close()
-            self.tasks.transport.protocol.conn_lost_callback()
+            self.notify_connection_lost()
+            self.tasks.transport.protocol.close(reconnect=True)
             return
 
         loop = asyncio.get_running_loop()
@@ -197,16 +197,13 @@ async def async_connect(transport):
 class AsyncTCPMySensorsProtocol(BaseMySensorsProtocol, asyncio.Protocol):
     """Async TCP protocol class."""
 
-    def connection_lost(self, exc):
+    def connection_lost(self, exc: Exception | None) -> None:
         """Handle lost connection."""
         _LOGGER.debug("Connection lost with %s", self.transport)
         if self.gateway.cancel_check_conn:
             self.gateway.cancel_check_conn()
             self.gateway.cancel_check_conn = None
-        if exc:
-            _LOGGER.error(exc)
-            self.conn_lost_callback()
-        self.transport = None
+        self._connection_lost(exc)
 
 
 class TCPTransport(serial.threaded.ReaderThread):

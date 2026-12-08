@@ -53,8 +53,6 @@ def handle_presentation(msg):
             return None
         msg.gateway.sensors[msg.node_id].type = msg.sub_type
         msg.gateway.sensors[msg.node_id].protocol_version = msg.payload
-        # Set reboot to False after a node reboot.
-        msg.gateway.sensors[msg.node_id].reboot = False
         msg.gateway.alert(msg)
         return msg
     # this is a presentation of a child sensor
@@ -88,15 +86,6 @@ def handle_set(msg):
 
     msg.gateway.alert(msg)
 
-    # Check if reboot is true
-    if sensor.reboot:
-        return msg.copy(
-            child_id=SYSTEM_CHILD_ID,
-            type=msg.gateway.const.MessageType.internal,
-            ack=0,
-            sub_type=msg.gateway.const.Internal.I_REBOOT,
-            payload="",
-        )
     return None
 
 

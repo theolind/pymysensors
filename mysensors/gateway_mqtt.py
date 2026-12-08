@@ -1,12 +1,23 @@
 """Implement an MQTT gateway."""
 
 import logging
+from types import ModuleType
 
 from mysensors import BaseAsyncGateway, BaseSyncGateway, Gateway, Message
+from .const import SYSTEM_CHILD_ID
 from .handler import handle_presentation
 from .transport import Transport
 
 _LOGGER = logging.getLogger(__name__)
+
+
+def _is_firmware_stream(msg: Message, const: ModuleType) -> bool:
+    return msg.type == const.MessageType.stream and msg.sub_type in (
+        const.Stream.ST_FIRMWARE_CONFIG_REQUEST,
+        const.Stream.ST_FIRMWARE_CONFIG_RESPONSE,
+        const.Stream.ST_FIRMWARE_REQUEST,
+        const.Stream.ST_FIRMWARE_RESPONSE,
+    )
 
 
 class BaseMQTTGateway(Gateway):
@@ -19,7 +30,7 @@ class BaseMQTTGateway(Gateway):
             self.handlers, self._handle_presentation
         )
 
-    def init_topics(self):
+    def init_topics(self) -> None:
         """Set up initial subscription of mysensors topics."""
         _LOGGER.info("Setting up initial MQTT topic subscription")
         init_topics = [
@@ -61,6 +72,16 @@ class BaseMQTTGateway(Gateway):
         ]
         topics.append(f"/{msg.node_id}/+/{int(self.const.MessageType.stream)}/+/+")
         self.tasks.transport.handle_subscription(topics)
+
+    def handle_cached_message(self, data: str) -> str | None:
+        """Process MQTT data that the broker has not identified as live."""
+        return self._process_message(data, self._handle_cached_message)
+
+    def _handle_cached_message(self, msg: Message) -> Message | None:
+        # Cached sensor state is useful, but cannot advance a firmware update.
+        if _is_firmware_stream(msg, self.const):
+            return None
+        return self._handle_message(msg)
 
     def parse_mqtt_to_message(self, topic, payload, qos):
         """Parse a MQTT topic and payload.
@@ -150,6 +171,12 @@ class AsyncMQTTGateway(BaseAsyncGateway, BaseMQTTGateway):
         )
         super().__init__(transport, **kwargs)
 
+    def init_topics(self) -> None:
+        """Subscribe to firmware announcements before a node presents itself."""
+        super().init_topics()
+        stream = int(self.const.MessageType.stream)
+        self.tasks.transport.handle_subscription(f"/+/{SYSTEM_CHILD_ID}/{stream}/+/+")
+
     async def get_gateway_id(self):
         """Return a unique id for the gateway."""
         return self._get_gateway_id()
@@ -180,11 +207,12 @@ class MQTTTransport(Transport):
         # prefix/node/child/type/ack/subtype : payload
         self.gateway = gateway
 
-    def disconnect(self):
+    def disconnect(self) -> None:
         """Disconnect from the transport.
 
         The MQTT gateway doesn't need to disconnect.
         """
+        self.gateway.notify_connection_lost(recoverable=False)
 
     def handle_subscription(self, topics):
         """Handle subscription of topics."""
@@ -203,18 +231,26 @@ class MQTTTransport(Transport):
             except Exception as exception:  # pylint: disable=broad-except
                 _LOGGER.exception("Subscribe to %s failed: %s", topic, exception)
 
-    def recv(self, topic, payload, qos):
+    def recv(
+        self, topic: str, payload: object, qos: int | None, retain: bool | None = None
+    ) -> None:
         """Receive a MQTT message.
 
         Call this method when a message is received from the MQTT broker.
+        Pass the broker retain flag; firmware updates require an explicit False.
         """
         data = self.gateway.parse_mqtt_to_message(topic, payload, qos)
         if data is None:
             return
         _LOGGER.debug("Receiving %s", data)
-        self.gateway.tasks.add_job(self.gateway.logic, data)
+        dispatch = (
+            self.gateway.logic
+            if retain is False
+            else self.gateway.handle_cached_message
+        )
+        self.gateway.tasks.add_job(dispatch, data)
 
-    def send(self, message):
+    def send(self, message: str | None) -> None:
         """Publish a command string to the gateway via MQTT."""
         if not message:
             return
@@ -222,8 +258,17 @@ class MQTTTransport(Transport):
         topic = self.out_prefix + topic
         try:
             _LOGGER.debug("Publishing %s", message.strip())
-            self._pub_callback(topic, payload, qos, self._retain)
+            # Reboots/offers/blocks must never be replayed as retained commands.
+            msg = Message(message)
+            const = self.gateway.const
+            reboot = (
+                msg.type == const.MessageType.internal
+                and msg.sub_type == const.Internal.I_REBOOT
+            )
+            retain = self._retain and not (reboot or _is_firmware_stream(msg, const))
+            self._pub_callback(topic, payload, qos, retain)
         except Exception as exception:  # pylint: disable=broad-except
+            self.gateway.notify_connection_lost(recoverable=False)
             _LOGGER.exception("Publish to %s failed: %s", topic, exception)
 
 

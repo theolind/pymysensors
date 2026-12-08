@@ -1,10 +1,15 @@
 """Organize MySensors transports."""
 
+from __future__ import annotations
+
 import asyncio
+from collections.abc import Callable
 import logging
 import threading
 
 import serial.threaded
+
+from . import Gateway
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -28,18 +33,20 @@ class Transport:
         self.reconnect_timeout = reconnect_timeout
         self.timeout = timeout
 
-    def disconnect(self):
+    def disconnect(self) -> None:
         """Disconnect from the transport."""
-        if not self.protocol or not self.protocol.transport:
-            self.protocol = None  # Make sure protocol is None
-            return
-        _LOGGER.info("Disconnecting from gateway")
-        self.protocol.transport.close()
-        self.protocol = None
+        self.gateway.notify_connection_lost(recoverable=False)
+        protocol, self.protocol = self.protocol, None
+        if protocol is not None and protocol.transport is not None:
+            _LOGGER.info("Disconnecting from gateway")
+            protocol.close()
 
-    def send(self, message):
+    def send(self, message: str | None) -> None:
         """Write a message to the gateway."""
-        if not message or not self.protocol or not self.protocol.transport:
+        if not message:
+            return
+        if not self.protocol or not self.protocol.transport:
+            self.gateway.notify_connection_lost()
             return
         if not self.can_log:
             _LOGGER.debug("Sending %s", message.strip())
@@ -49,8 +56,8 @@ class Transport:
             _LOGGER.error(
                 "Failed writing to transport %s: %s", self.protocol.transport, exc
             )
-            self.protocol.transport.close()
-            self.protocol.conn_lost_callback()
+            self.gateway.notify_connection_lost(recoverable=False)
+            self.protocol.close(reconnect=True)
 
 
 class SyncTransport(Transport):
@@ -67,7 +74,7 @@ class SyncTransport(Transport):
         connect_thread = threading.Thread(target=self._connect, args=(self,))
         connect_thread.start()
 
-    def send(self, message):
+    def send(self, message: str | None) -> None:
         """Write a message to the gateway."""
         with self._lock:
             super().send(message)
@@ -80,10 +87,11 @@ class AsyncTransport(Transport):
         """Set up transport."""
         super().__init__(*args, **kwargs)
 
-        def conn_lost():
+        def conn_lost() -> None:
             """Handle connection_lost in protocol class."""
-            loop = asyncio.get_running_loop()
-            self.connect_task = loop.create_task(self.connect())
+            if self.protocol is not None:
+                loop = asyncio.get_running_loop()
+                self.connect_task = loop.create_task(self.connect())
 
         if not protocol:
             protocol = AsyncMySensorsProtocol
@@ -99,24 +107,37 @@ class BaseMySensorsProtocol(serial.threaded.LineReader):
 
     TERMINATOR = b"\n"
 
-    def __init__(self, gateway, conn_lost_callback):
+    def __init__(
+        self, gateway: Gateway, conn_lost_callback: Callable[[], None]
+    ) -> None:
         """Set up base protocol."""
         super().__init__()
         self.gateway = gateway
         self.conn_lost_callback = conn_lost_callback
+        self._reconnect_on_close: bool | None = None
 
     def __repr__(self):
         """Return the representation."""
         return f"<{self.__class__.__name__}>"
 
-    def connection_made(self, transport):
+    def connection_made(
+        self, transport: asyncio.Transport | serial.threaded.ReaderThread
+    ) -> None:
         """Handle created connection."""
         super().connection_made(transport)
+        # A reused protocol can hold a partial line from the previous connection.
+        self.buffer = bytearray()
+        self._reconnect_on_close = None
         if hasattr(self.transport, "serial"):
             _LOGGER.info("Connected to %s", self.transport.serial)
         else:
             _LOGGER.info("Connected to %s", self.transport)
         self._connection_made()
+
+    def close(self, *, reconnect: bool = False) -> None:
+        """Close the connection and let the loss callback handle any reconnect."""
+        self._reconnect_on_close = reconnect
+        self.transport.close()
 
     def handle_line(self, line):
         """Handle incoming string data one line at a time."""
@@ -136,14 +157,18 @@ class BaseMySensorsProtocol(serial.threaded.LineReader):
         if self.gateway.on_conn_made is not None:
             self.gateway.on_conn_made(self.gateway)
 
-    def _connection_lost(self, exc):
+    def _connection_lost(self, exc: Exception | None) -> None:
         """Call connection lost callbacks."""
+        reconnect = self._reconnect_on_close
+        if reconnect is None:
+            reconnect = self.gateway.notify_connection_lost() or bool(exc)
         if self.gateway.on_conn_lost is not None:
             self.gateway.on_conn_lost(self.gateway, exc)
         if exc:
             _LOGGER.error(exc)
-            self.conn_lost_callback()
         self.transport = None
+        if reconnect:
+            self.conn_lost_callback()
 
 
 class AsyncMySensorsProtocol(BaseMySensorsProtocol, asyncio.Protocol):
