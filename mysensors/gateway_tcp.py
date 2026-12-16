@@ -87,7 +87,7 @@ def sync_connect(transport):
             sock = socket.create_connection(
                 transport.gateway.server_address, transport.reconnect_timeout
             )
-        except socket.timeout:
+        except TimeoutError:
             _LOGGER.error(
                 "Connecting to socket timed out for %s",
                 transport.gateway.server_address,
@@ -157,17 +157,15 @@ async def async_connect(transport):
         while True:
             _LOGGER.info("Trying to connect to %s", transport.gateway.server_address)
             try:
-                await asyncio.wait_for(
-                    loop.create_connection(
+                async with asyncio.timeout(transport.reconnect_timeout):
+                    await loop.create_connection(
                         lambda: transport.protocol, *transport.gateway.server_address
-                    ),
-                    transport.reconnect_timeout,
-                )
+                    )
                 transport.gateway.tcp_check_timer = time.time()
                 transport.gateway.tcp_disconnect_timer = time.time()
                 transport.gateway.check_connection()
                 return
-            except asyncio.TimeoutError:
+            except TimeoutError:
                 _LOGGER.error(
                     "Connecting to socket timed out for %s",
                     transport.gateway.server_address,

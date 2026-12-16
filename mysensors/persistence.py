@@ -42,7 +42,7 @@ class Persistence:
 
     def _load_json(self, filename):
         """Load sensors from json file."""
-        with open(filename, "r", encoding="utf-8") as file_handle:
+        with open(filename, encoding="utf-8") as file_handle:
             self._sensors.update(json.load(file_handle, cls=MySensorsJSONDecoder))
 
     def save_sensors(self):
