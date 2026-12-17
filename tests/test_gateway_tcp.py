@@ -61,3 +61,10 @@ def test_gateway_keyword_arguments(gateway_class):
     assert gateway.tasks.persistence is None
     assert gateway.tasks.transport.timeout == 2.0
     assert gateway.tasks.transport.reconnect_timeout == 20.0
+
+
+@pytest.mark.parametrize("gateway_class", [TCPGateway, AsyncTCPGateway])
+def test_gateway_unknown_keyword_argument(gateway_class):
+    """Test that a TCP gateway rejects an unknown keyword argument."""
+    with pytest.raises(TypeError, match="protocol_versoin"):
+        gateway_class("127.0.0.1", protocol_versoin="2.2")
