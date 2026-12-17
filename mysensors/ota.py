@@ -1,10 +1,11 @@
 """Handle MySensors OTA FW updates."""
+
 import binascii
 import logging
 import os
 import struct
 
-import crcmod.predefined
+import crc
 from intelhex import IntelHex, IntelHexError
 
 FIRMWARE_BLOCK_SIZE = 16
@@ -30,9 +31,8 @@ def fw_int_to_hex(*args):
 
 def compute_crc(data):
     """Compute CRC16 of data and return an int."""
-    crc16 = crcmod.predefined.Crc("modbus")
-    crc16.update(data)
-    return int(crc16.hexdigest(), 16)
+    crc16 = crc.Calculator(crc.Crc16.MODBUS)
+    return crc16.checksum(data)
 
 
 def load_fw(path):
@@ -44,7 +44,7 @@ def load_fw(path):
         return None
     try:
         intel_hex = IntelHex()
-        with open(path, "r", encoding="utf-8") as file_handle:
+        with open(path, encoding="utf-8") as file_handle:
             intel_hex.fromfile(file_handle, format="hex")
         return intel_hex.tobinstr()
     except (IntelHexError, TypeError, ValueError) as exc:
@@ -129,7 +129,7 @@ class OTAFirmware:
 
     def respond_fw_config(self, msg):
         """Respond to a firmware config request."""
-        (req_fw_type, req_fw_ver, req_blocks, req_crc, bloader_ver) = fw_hex_to_int(
+        req_fw_type, req_fw_ver, req_blocks, req_crc, bloader_ver = fw_hex_to_int(
             msg.payload, 5
         )
         _LOGGER.debug(
@@ -171,7 +171,7 @@ class OTAFirmware:
             fw_type, fw_ver = int(fw_type), int(fw_ver)
         except ValueError:
             _LOGGER.error(
-                "Firmware type %s or version %s not valid, " "please enter integers",
+                "Firmware type %s or version %s not valid, please enter integers",
                 fw_type,
                 fw_ver,
             )

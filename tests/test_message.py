@@ -1,4 +1,5 @@
 """Test mysensors messages."""
+
 from unittest import mock
 
 import pytest
@@ -124,6 +125,13 @@ SET_FIXTURES_20.update(
         "V_VAR": "100",
         "V_VA": "500",
         "V_POWER_FACTOR": "0.9",
+    }
+)
+
+SET_FIXTURES_24 = dict(SET_FIXTURES_20)
+SET_FIXTURES_24.update(
+    {
+        "V_TILT": "100",
     }
 )
 
@@ -301,7 +309,8 @@ def test_validate_bad_pres(protocol_version, name, payload):
     + [("1.5", name, payload) for name, payload in SET_FIXTURES_15.items()]
     + [("2.0", name, payload) for name, payload in SET_FIXTURES_20.items()]
     + [("2.1", name, payload) for name, payload in SET_FIXTURES_20.items()]
-    + [("2.2", name, payload) for name, payload in SET_FIXTURES_20.items()],
+    + [("2.2", name, payload) for name, payload in SET_FIXTURES_20.items()]
+    + [("2.4", name, payload) for name, payload in SET_FIXTURES_24.items()],
 )
 def test_validate_set(protocol_version, name, payload):
     """Test Set messages."""

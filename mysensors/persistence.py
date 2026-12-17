@@ -1,4 +1,5 @@
 """Handle persistence."""
+
 import json
 import logging
 import os
@@ -41,7 +42,7 @@ class Persistence:
 
     def _load_json(self, filename):
         """Load sensors from json file."""
-        with open(filename, "r", encoding="utf-8") as file_handle:
+        with open(filename, encoding="utf-8") as file_handle:
             self._sensors.update(json.load(file_handle, cls=MySensorsJSONDecoder))
 
     def save_sensors(self):
@@ -109,6 +110,7 @@ class Persistence:
         try:
             func = getattr(self, f"_{action}_{ext[1:]}")
         except AttributeError as exc:
+            # pylint: disable-next=broad-exception-raised
             raise Exception(f"Unsupported file type {ext[1:]}") from exc
         func(filename)
 
@@ -146,7 +148,7 @@ class MySensorsJSONDecoder(json.JSONDecoder):
         """Set up decoder."""
         json.JSONDecoder.__init__(self, object_hook=self.dict_to_object)
 
-    def dict_to_object(self, obj):  # pylint: disable=no-self-use
+    def dict_to_object(self, obj):
         """Return object from dict."""
         if not isinstance(obj, dict):
             return obj

@@ -1,4 +1,5 @@
 """Implement a serial gateway."""
+
 import asyncio
 import logging
 import time
@@ -6,7 +7,7 @@ import time
 import serial
 import serial.threaded
 import serial.tools.list_ports
-import serial_asyncio
+import serial_asyncio_fast
 
 from mysensors import BaseSyncGateway, BaseAsyncGateway, Gateway
 from .transport import AsyncTransport, SyncTransport
@@ -75,27 +76,27 @@ def sync_connect(transport):
 class AsyncSerialGateway(BaseAsyncGateway, BaseSerialGateway):
     """MySensors async serial gateway."""
 
-    def __init__(self, *args, loop=None, **kwargs):
+    def __init__(self, *args, **kwargs):
         """Set up serial gateway."""
-        transport = AsyncTransport(self, async_connect, loop=loop, **kwargs)
-        super().__init__(transport, *args, loop=loop, **kwargs)
+        transport = AsyncTransport(self, async_connect, **kwargs)
+        super().__init__(transport, *args, **kwargs)
 
     async def get_gateway_id(self):
         """Return a unique id for the gateway."""
-        serial_number = await self.tasks.loop.run_in_executor(
-            None, self._get_gateway_id
-        )
+        loop = asyncio.get_running_loop()
+        serial_number = await loop.run_in_executor(None, self._get_gateway_id)
         return serial_number
 
 
 async def async_connect(transport):
     """Connect to the serial port."""
+    loop = asyncio.get_running_loop()
     try:
         while True:
             _LOGGER.info("Trying to connect to %s", transport.gateway.port)
             try:
-                await serial_asyncio.create_serial_connection(
-                    transport.loop,
+                await serial_asyncio_fast.create_serial_connection(
+                    loop,
                     lambda: transport.protocol,
                     transport.gateway.port,
                     transport.gateway.baud,
@@ -110,3 +111,4 @@ async def async_connect(transport):
                 await asyncio.sleep(transport.reconnect_timeout)
     except asyncio.CancelledError:
         _LOGGER.debug("Connect attempt to %s cancelled", transport.gateway.port)
+        raise

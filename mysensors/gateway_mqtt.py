@@ -1,4 +1,5 @@
 """Implement an MQTT gateway."""
+
 import logging
 
 from mysensors import BaseAsyncGateway, BaseSyncGateway, Gateway, Message
@@ -101,8 +102,6 @@ class BaseMQTTGateway(Gateway):
 class MQTTGateway(BaseSyncGateway, BaseMQTTGateway):
     """MySensors MQTT client gateway."""
 
-    # pylint: disable=too-many-arguments
-
     def __init__(
         self,
         pub_callback,
@@ -131,13 +130,10 @@ class MQTTGateway(BaseSyncGateway, BaseMQTTGateway):
 class AsyncMQTTGateway(BaseAsyncGateway, BaseMQTTGateway):
     """MySensors async MQTT client gateway."""
 
-    # pylint: disable=too-many-arguments
-
     def __init__(
         self,
         pub_callback,
         sub_callback,
-        loop=None,
         in_prefix="",
         out_prefix="",
         retain=True,
@@ -152,7 +148,7 @@ class AsyncMQTTGateway(BaseAsyncGateway, BaseMQTTGateway):
             out_prefix=out_prefix,
             retain=retain,
         )
-        super().__init__(transport, loop=loop, **kwargs)
+        super().__init__(transport, **kwargs)
 
     async def get_gateway_id(self):
         """Return a unique id for the gateway."""
@@ -161,8 +157,6 @@ class AsyncMQTTGateway(BaseAsyncGateway, BaseMQTTGateway):
 
 class MQTTTransport(Transport):
     """MySensors MQTT transport."""
-
-    # pylint: disable=too-many-arguments
 
     def __init__(
         self,

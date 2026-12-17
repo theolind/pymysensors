@@ -1,6 +1,8 @@
 """Helpers for const."""
-from distutils.version import LooseVersion as parse_ver
+
 from importlib import import_module
+
+from awesomeversion import AwesomeVersion
 
 LOADED_CONST = {}
 
@@ -10,6 +12,7 @@ CONST_VERSIONS = {
     "2.0": "mysensors.const_20",
     "2.1": "mysensors.const_21",
     "2.2": "mysensors.const_22",
+    "2.4": "mysensors.const_24",
 }
 
 SYSTEM_CHILD_ID = 255
@@ -21,7 +24,7 @@ def get_const(protocol_version):
         (
             CONST_VERSIONS[const_version]
             for const_version in sorted(CONST_VERSIONS, reverse=True)
-            if parse_ver(protocol_version) >= parse_ver(const_version)
+            if AwesomeVersion(protocol_version) >= AwesomeVersion(const_version)
         ),
         "mysensors.const_14",
     )
