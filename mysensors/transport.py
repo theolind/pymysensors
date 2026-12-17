@@ -9,6 +9,14 @@ import serial.threaded
 _LOGGER = logging.getLogger(__name__)
 
 
+TRANSPORT_KWARGS = ("timeout", "reconnect_timeout")
+
+
+def pop_transport_kwargs(kwargs):
+    """Remove and return the transport keyword arguments from kwargs."""
+    return {key: kwargs.pop(key) for key in TRANSPORT_KWARGS if key in kwargs}
+
+
 class Transport:
     """Handle gateway transport.
 

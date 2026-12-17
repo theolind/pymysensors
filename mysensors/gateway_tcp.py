@@ -11,7 +11,12 @@ import serial.threaded
 from getmac import get_mac_address
 
 from mysensors import BaseAsyncGateway, BaseSyncGateway, Gateway, Message
-from .transport import AsyncTransport, BaseMySensorsProtocol, SyncTransport
+from .transport import (
+    AsyncTransport,
+    BaseMySensorsProtocol,
+    SyncTransport,
+    pop_transport_kwargs,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -71,7 +76,7 @@ class TCPGateway(BaseSyncGateway, BaseTCPGateway):
 
     def __init__(self, *args, **kwargs):
         """Set up TCP gateway."""
-        transport = SyncTransport(self, sync_connect, **kwargs)
+        transport = SyncTransport(self, sync_connect, **pop_transport_kwargs(kwargs))
         super().__init__(transport, *args, **kwargs)
 
     def get_gateway_id(self):
@@ -124,7 +129,9 @@ class AsyncTCPGateway(BaseAsyncGateway, BaseTCPGateway):
         """Set up TCP gateway."""
         self.cancel_check_conn = None
         protocol = AsyncTCPMySensorsProtocol
-        transport = AsyncTransport(self, async_connect, protocol=protocol, **kwargs)
+        transport = AsyncTransport(
+            self, async_connect, protocol=protocol, **pop_transport_kwargs(kwargs)
+        )
         super().__init__(transport, *args, **kwargs)
 
     def check_connection(self):
