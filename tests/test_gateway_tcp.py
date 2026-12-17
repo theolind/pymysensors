@@ -3,7 +3,9 @@
 import asyncio
 from unittest import mock
 
-from mysensors.gateway_tcp import async_connect
+import pytest
+
+from mysensors.gateway_tcp import AsyncTCPGateway, TCPGateway, async_connect
 
 
 def test_async_connect_retry_after_timeout(caplog):
@@ -33,3 +35,29 @@ def test_async_connect_retry_after_timeout(caplog):
     assert calls == 2
     assert "Connecting to socket timed out for" in caplog.text
     assert transport.gateway.check_connection.call_count == 1
+
+
+@pytest.mark.parametrize("gateway_class", [TCPGateway, AsyncTCPGateway])
+def test_gateway_keyword_arguments(gateway_class):
+    """Test that a TCP gateway passes its keyword arguments on."""
+
+    def event_callback(_):
+        """Handle gateway events."""
+
+    gateway = gateway_class(
+        "127.0.0.1",
+        port=5004,
+        timeout=2.0,
+        reconnect_timeout=20.0,
+        event_callback=event_callback,
+        persistence=False,
+        persistence_file="mysensors.pickle",
+        protocol_version="2.2",
+    )
+
+    assert gateway.server_address == ("127.0.0.1", 5004)
+    assert gateway.event_callback is event_callback
+    assert gateway.protocol_version == "2.2"
+    assert gateway.tasks.persistence is None
+    assert gateway.tasks.transport.timeout == 2.0
+    assert gateway.tasks.transport.reconnect_timeout == 20.0
