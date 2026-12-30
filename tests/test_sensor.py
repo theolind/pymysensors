@@ -4,7 +4,7 @@ import pytest
 import voluptuous
 
 from mysensors.sensor import ChildSensor, Sensor
-from mysensors.const import get_const
+from mysensors.const import CONST_VERSIONS, get_const
 
 
 def test_is_smart_sleep_node():
@@ -198,3 +198,26 @@ def test_validate_child_state():
         sensor.validate_child_state(child_id, None, "50")
 
     sensor.validate_child_state(child_id, value_type, "50")
+
+
+@pytest.mark.parametrize("protocol_version", [*CONST_VERSIONS, "2.3"])
+def test_get_schema_all_child_types(protocol_version):
+    """Test that all child types have a schema when the latest version is loaded."""
+    get_const("2.4")
+    const = get_const(protocol_version)
+
+    for child_type in const.VALID_TYPES:
+        child = ChildSensor(0, child_type)
+        assert child.get_schema(protocol_version)
+
+
+def test_validate_cover_tilt():
+    """Test that cover tilt is only valid from protocol version 2.4."""
+    const = get_const("2.4")
+    child = ChildSensor(0, const.Presentation.S_COVER)
+    values = {const.SetReq.V_TILT: "50"}
+
+    assert child.validate("2.4", values) == values
+
+    with pytest.raises(voluptuous.Invalid):
+        child.validate("2.2", values)
