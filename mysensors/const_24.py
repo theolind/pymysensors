@@ -150,7 +150,10 @@ VALID_SETREQ.update(
 )
 
 VALID_TYPES = dict(VALID_TYPES)
-VALID_TYPES.setdefault(Presentation.S_COVER, []).append(SetReq.V_TILT)
+VALID_TYPES[Presentation.S_COVER] = [
+    *VALID_TYPES[Presentation.S_COVER],
+    SetReq.V_TILT,
+]
 
 VALID_PAYLOADS = {
     MessageType.presentation: VALID_PRESENTATION,
