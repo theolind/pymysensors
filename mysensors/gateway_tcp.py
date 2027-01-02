@@ -11,7 +11,12 @@ import serial.threaded
 from getmac import get_mac_address
 
 from mysensors import BaseAsyncGateway, BaseSyncGateway, Gateway, Message
-from .transport import AsyncTransport, BaseMySensorsProtocol, SyncTransport
+from .transport import (
+    AsyncTransport,
+    BaseMySensorsProtocol,
+    SyncTransport,
+    pop_transport_kwargs,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -71,7 +76,7 @@ class TCPGateway(BaseSyncGateway, BaseTCPGateway):
 
     def __init__(self, *args, **kwargs):
         """Set up TCP gateway."""
-        transport = SyncTransport(self, sync_connect, **kwargs)
+        transport = SyncTransport(self, sync_connect, **pop_transport_kwargs(kwargs))
         super().__init__(transport, *args, **kwargs)
 
     def get_gateway_id(self):
@@ -87,7 +92,7 @@ def sync_connect(transport):
             sock = socket.create_connection(
                 transport.gateway.server_address, transport.reconnect_timeout
             )
-        except socket.timeout:
+        except TimeoutError:
             _LOGGER.error(
                 "Connecting to socket timed out for %s",
                 transport.gateway.server_address,
@@ -124,7 +129,9 @@ class AsyncTCPGateway(BaseAsyncGateway, BaseTCPGateway):
         """Set up TCP gateway."""
         self.cancel_check_conn = None
         protocol = AsyncTCPMySensorsProtocol
-        transport = AsyncTransport(self, async_connect, protocol=protocol, **kwargs)
+        transport = AsyncTransport(
+            self, async_connect, protocol=protocol, **pop_transport_kwargs(kwargs)
+        )
         super().__init__(transport, *args, **kwargs)
 
     def check_connection(self) -> None:
@@ -157,17 +164,15 @@ async def async_connect(transport):
         while True:
             _LOGGER.info("Trying to connect to %s", transport.gateway.server_address)
             try:
-                await asyncio.wait_for(
-                    loop.create_connection(
+                async with asyncio.timeout(transport.reconnect_timeout):
+                    await loop.create_connection(
                         lambda: transport.protocol, *transport.gateway.server_address
-                    ),
-                    transport.reconnect_timeout,
-                )
+                    )
                 transport.gateway.tcp_check_timer = time.time()
                 transport.gateway.tcp_disconnect_timer = time.time()
                 transport.gateway.check_connection()
                 return
-            except asyncio.TimeoutError:
+            except TimeoutError:
                 _LOGGER.error(
                     "Connecting to socket timed out for %s",
                     transport.gateway.server_address,
