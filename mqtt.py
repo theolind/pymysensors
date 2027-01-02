@@ -1,5 +1,7 @@
 """Example for using pymysensors with mqtt."""
 
+from collections.abc import Callable
+
 import paho.mqtt.client as mqtt
 
 from mysensors import mysensors
@@ -18,16 +20,20 @@ class MQTT:
         """Publish an MQTT message."""
         self._mqttc.publish(topic, payload, qos, retain)
 
-    def subscribe(self, topic, callback, qos):
+    def subscribe(
+        self, topic: str, callback: Callable[[str, str, int, bool], None], qos: int
+    ) -> None:
         """Subscribe to an MQTT topic."""
         # pylint: disable=unused-argument
 
         if topic in self.topics:
             return
 
-        def _message_callback(mqttc, userdata, msg):
+        def _message_callback(
+            mqttc: mqtt.Client, userdata: object, msg: mqtt.MQTTMessage
+        ) -> None:
             """Run callback for received message."""
-            callback(msg.topic, msg.payload.decode("utf-8"), msg.qos)
+            callback(msg.topic, msg.payload.decode("utf-8"), msg.qos, msg.retain)
 
         self._mqttc.subscribe(topic, qos)
         self._mqttc.message_callback_add(topic, _message_callback)

@@ -155,6 +155,92 @@ The MQTT gateway requires MySensors serial API v2.0 or greater and the MQTT clie
 
 ### Over the air (OTA) firmware updates
 
+Async gateways support one `install_firmware` session at a time. **Keep the node
+awake** when starting the install. The gateway sends the reboot immediately.
+For a sleeping node, use `update_fw` to queue the reboot for a wake window.
+
+`FirmwareImage.from_file` reads `.bin`, `.hex` and `.ihex` files synchronously.
+Use `asyncio.to_thread` to keep the event loop responsive.
+
+```py
+import asyncio
+from mysensors.gateway_serial import AsyncSerialGateway
+from mysensors.ota import FirmwareImage, FirmwareUpdateError
+
+async def install():
+    gateway = AsyncSerialGateway('/dev/ttyACM0', protocol_version='2.3')
+    await gateway.start()
+    try:
+        image = await asyncio.to_thread(
+            FirmwareImage.from_file, '/path/to/firmware.bin', 42, 9
+        )
+        installed = await gateway.install_firmware(
+            31, image, progress_callback=lambda percent: print(f'{percent}%'),
+            timeout=30.0, confirmation_timeout=60.0,
+        )
+        print(f'Node 31 runs firmware version {installed.firmware_version}')
+    except FirmwareUpdateError as error:
+        print(f'Install was not confirmed: {error}')
+    finally:
+        await gateway.stop()
+
+asyncio.run(install())
+```
+
+Async gateways handle valid firmware configuration requests even before a node
+presents its sensors. Without a pending update, the gateway replies with the
+current image configuration so the bootloader can start the application.
+The event callback can therefore receive a node ID that is absent from
+`gateway.sensors`. Look up `gateway.firmware_configs[msg.node_id]` for its
+firmware type, version, block count, CRC and bootloader version. Sync gateways
+serve queued updates for presented nodes and skip this discovery step.
+
+Images are padded with `FF` to the next 128-byte boundary, without an extra page
+for already aligned images. IntelHEX addresses start at zero, with gaps filled
+with `FF`. Empty, malformed or oversized imports raise `ValueError`.
+
+The session arms before sending exactly one direct reboot. Only that image is
+served, including duplicate or descending block requests. Automatic presentation
+requests for the target are deferred during installation to avoid restarting a
+bootloader handshake. Incoming application events are still handled. Progress is a
+synchronous integer callback, capped at 99 during transfer. A successful return
+and 100 require every block to have been served, a subsequent config matching
+all four image words, and then fresh application presentation, sketch information
+or heartbeat. Bootloader config alone is not proof of installation. The host
+acknowledges the final current config so AVR bootloaders can enter the application.
+
+`timeout` limits transfer inactivity; a whole transfer also has a deadline of
+`min(3600, timeout * (image.blocks + 1))` seconds. `confirmation_timeout` is a fixed
+proof deadline starting after all blocks are served. USB disconnection during
+the initial reboot or final confirmation allows normal gateway reconnect within
+those deadlines. A transfer disconnect, explicit stop, cancellation, wrong
+running image or timeout ends the session. No session is persisted or replayed,
+and no reboot is automatically retried. An identical initial config can receive
+the same offer again before any block is served; this does not extend either
+transfer deadline. A stale or changed config after blocks start fails the install.
+
+MQTT publishes reboots and firmware messages without retention. MQTT adapters
+must pass the broker's retain flag to the registered receive callback as its
+fourth argument, `callback(message.topic, payload, message.qos, message.retain)`.
+Retained messages and messages with an unknown retain flag can still update
+sensor state. Firmware offers, block requests, and confirmation evidence require
+a live flag (`False` or `0`). This also applies to the reboot triggered by
+`update_fw`. Adapters that pass only three arguments must add the retain flag
+to use either update API.
+
+A second `install_firmware` call raises `FirmwareUpdateBusy` while a session is
+active. `update_fw` and `install_firmware` can run on different nodes. If both
+target the same node, the second call raises `FirmwareUpdateBusy` before
+sending a reboot or queuing any part of a batch. This includes the time spent
+reading the image for `update_fw`.
+
+The `update_fw` reservation ends once every block has been served and the node
+reports the matching configuration followed by fresh application activity. The image
+remains cached for later calls to `update_fw`. Both `FirmwareUpdateBusy` and
+`FirmwareUpdateTimeout` inherit from `FirmwareUpdateError`.
+
+#### Queue a firmware update with `update_fw`
+
 Call `Gateway` method `update_fw` to set one or more nodes for OTA
 firmware update. The method takes three positional arguments and one
 keyword argument. The first argument should be the node id of the node to
@@ -166,10 +252,10 @@ optional and should be a path to a hex file with the new firmware.
 GATEWAY.update_fw([1, 2], 1, 2, fw_path='/path/to/firmware.hex')
 ```
 
-After the `update_fw` method has been called the node(s) will be requested
-to restart when pymysensors Gateway receives the next set message. After
-restart and during the MySensors `begin` method, the node will send a firmware
-config request. The pymysensors library will respond to the config request. If
+Use `await gateway.update_fw(...)` for an async gateway. After you queue an
+update, the gateway requests a reboot when it receives the next live set message
+from the target node. After restarting, the node sends a firmware config request
+from the MySensors `begin` method. The pymysensors library will respond to the config request. If
 the node receives a proper firmware config response it will send a firmware
 request for a block of firmware. The pymysensors library will handle this and
 send a firmware response message. The latter request-response conversation will

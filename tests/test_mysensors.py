@@ -7,8 +7,11 @@ from unittest import mock
 import pytest
 import voluptuous as vol
 
-from mysensors import BaseSyncGateway
+from mysensors import BaseAsyncGateway, BaseSyncGateway
+from mysensors.message import Message
+from mysensors.ota import prepare_fw
 from mysensors.sensor import Sensor
+from tests.ota_fixtures import CURRENT_CONFIG, line, words
 
 # pylint: disable=redefined-outer-name
 
@@ -49,6 +52,59 @@ def get_sensor(sensor_id, gateway):
 def test_logic_bad_message(gateway):
     """Test decode of bad message in logic method."""
     assert gateway.logic("bad;bad;bad;bad;bad;bad\n") is None
+
+
+def test_sync_firmware_handler_requires_presentation() -> None:
+    """Keep normal node checks and event delivery for custom sync handlers."""
+    event = mock.Mock()
+    gateway = get_gateway(event_callback=event)
+    handler = mock.Mock(return_value=None)
+    gateway.const.Stream.ST_FIRMWARE_CONFIG_REQUEST.set_handler(
+        gateway.handlers, handler
+    )
+    request = line(0, CURRENT_CONFIG.payload)
+    gateway.logic(request)
+    handler.assert_not_called()
+    event.assert_not_called()
+    gateway.add_sensor(31)
+    gateway.logic(request)
+    handler.assert_called_once()
+    event.assert_called_once_with(handler.call_args.args[0])
+
+
+def test_async_firmware_handlers() -> None:
+    """Allow per-gateway handlers to intercept requests before presentation."""
+    gateway = BaseAsyncGateway(mock.Mock(), protocol_version="2.3")
+    for stream, payload in (
+        (gateway.const.Stream.ST_FIRMWARE_CONFIG_REQUEST, CURRENT_CONFIG.payload),
+        (gateway.const.Stream.ST_FIRMWARE_REQUEST, words(42, 9, 0)),
+    ):
+        handler = mock.Mock(return_value=None)
+        stream.set_handler(gateway.handlers, handler)
+        assert gateway.logic(line(int(stream), payload)) is None
+        handler.assert_called_once()
+        assert handler.call_args.args[0].payload == payload
+    assert not gateway.firmware_configs
+
+
+def test_update_fw_from_presentation_callback() -> None:
+    """A presentation only clears reboot requests made before it arrived."""
+    gateway = BaseSyncGateway(mock.Mock(), protocol_version="2.3")
+    gateway.add_sensor(31)
+    sensor = gateway.sensors[31]
+    sensor.reboot = True
+    gateway.tasks.ota.firmware[42, 9] = prepare_fw(b"test")
+    observed = []
+
+    def queue_update(msg: Message) -> None:
+        """Observe the old reboot flag before queuing the next update."""
+        observed.append(sensor.reboot)
+        gateway.update_fw(msg.node_id, 42, 9)
+
+    gateway.event_callback = queue_update
+    gateway.logic(line(17, "2.3.2", kind=0))
+    assert observed == [False]
+    assert sensor.reboot
 
 
 def test_per_instance_handler():

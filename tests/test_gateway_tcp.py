@@ -6,6 +6,8 @@ from unittest import mock
 import pytest
 
 from mysensors.gateway_tcp import AsyncTCPGateway, TCPGateway, async_connect
+from mysensors.ota import FirmwareUpdateError
+from tests.ota_fixtures import IMAGE, line, words
 
 
 def test_async_connect_retry_after_timeout(caplog):
@@ -68,3 +70,24 @@ def test_gateway_unknown_keyword_argument(gateway_class):
     """Test that a TCP gateway rejects an unknown keyword argument."""
     with pytest.raises(TypeError, match="protocol_versoin"):
         gateway_class("127.0.0.1", protocol_versoin="2.2")
+
+
+@pytest.mark.asyncio
+async def test_tcp_connection_lost() -> None:
+    """TCP disconnect notifies the session and preserves the public callback."""
+    gateway = AsyncTCPGateway("localhost", protocol_version="2.3")
+    callback = mock.Mock()
+    gateway.on_conn_lost = callback
+    gateway.tasks.transport.protocol.connection_made(mock.Mock())
+    task = asyncio.create_task(gateway.install_firmware(31, IMAGE))
+    try:
+        await asyncio.sleep(0)
+        gateway.tasks.add_job(gateway.logic, line(0, words(42, 8, 8, 1, 3)))
+        gateway.tasks.transport.protocol.connection_lost(None)
+        with pytest.raises(FirmwareUpdateError):
+            await task
+        callback.assert_called_once_with(gateway, None)
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        await gateway.stop()

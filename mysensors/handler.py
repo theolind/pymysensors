@@ -4,6 +4,7 @@ import calendar
 import logging
 import time
 
+from . import BaseAsyncGateway
 from .const import SYSTEM_CHILD_ID
 from .util import Registry
 
@@ -53,8 +54,6 @@ def handle_presentation(msg):
             return None
         msg.gateway.sensors[msg.node_id].type = msg.sub_type
         msg.gateway.sensors[msg.node_id].protocol_version = msg.payload
-        # Set reboot to False after a node reboot.
-        msg.gateway.sensors[msg.node_id].reboot = False
         msg.gateway.alert(msg)
         return msg
     # this is a presentation of a child sensor
@@ -88,15 +87,6 @@ def handle_set(msg):
 
     msg.gateway.alert(msg)
 
-    # Check if reboot is true
-    if sensor.reboot:
-        return msg.copy(
-            child_id=SYSTEM_CHILD_ID,
-            type=msg.gateway.const.MessageType.internal,
-            ack=0,
-            sub_type=msg.gateway.const.Internal.I_REBOOT,
-            payload="",
-        )
     return None
 
 
@@ -133,14 +123,20 @@ def handle_internal(msg):
 @HANDLERS.register("stream")
 def handle_stream(msg):
     """Process a stream type message."""
-    if not msg.gateway.is_sensor(msg.node_id):
-        return None
     stream = msg.gateway.const.Stream(msg.sub_type)
+    # Async firmware handlers validate and alert even before presentation.
+    bootloader = isinstance(msg.gateway, BaseAsyncGateway) and stream in (
+        stream.ST_FIRMWARE_CONFIG_REQUEST,
+        stream.ST_FIRMWARE_REQUEST,
+    )
+    if not bootloader and not msg.gateway.is_sensor(msg.node_id):
+        return None
     handler = stream.get_handler(msg.gateway.handlers)
     if handler is None:
         return None
     resp = handler(msg)
-    msg.gateway.alert(msg)
+    if not bootloader:
+        msg.gateway.alert(msg)
     return resp
 
 
