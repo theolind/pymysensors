@@ -3,6 +3,7 @@
 import asyncio
 from collections import deque
 import logging
+from os import PathLike
 import threading
 import time
 from timeit import default_timer as timer
@@ -221,3 +222,20 @@ class AsyncTasks(Tasks):
         loop = asyncio.get_running_loop()
         await loop.run_in_executor(None, self.persistence.safe_load_sensors)
         await self.persistence.schedule_save_sensors()
+
+    async def update_fw(
+        self,
+        nids: int | list[int],
+        fw_type: int | str,
+        fw_ver: int | str,
+        fw_path: str | PathLike[str] | None = None,
+    ) -> None:
+        """Read a firmware image and queue it for the original target nodes."""
+        nodes = list(nids) if isinstance(nids, list) else [nids]
+        with self.ota.reserve_update(nodes):
+            fw_bin = None
+            if fw_path:
+                fw_bin = await asyncio.to_thread(load_fw, fw_path)
+                if not fw_bin:
+                    return
+            self.ota.make_update(nodes, fw_type, fw_ver, fw_bin)

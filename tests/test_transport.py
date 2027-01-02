@@ -180,7 +180,7 @@ def test_connection_lost_handlers(
     connection_transport: mock.MagicMock,
     reconnect_callback: mock.MagicMock,
 ) -> None:
-    """Call every registered handler even when the first requests reconnect."""
+    """Notify every handler without letting callbacks request reconnection."""
     handlers = [mock.Mock(return_value=True), mock.Mock(return_value=False)]
     for handler in handlers:
         gateway.add_connection_lost_handler(handler)
@@ -190,19 +190,16 @@ def test_connection_lost_handlers(
     transport.protocol.connection_lost(None)
 
     for handler in handlers:
-        handler.assert_called_once_with(recoverable=True)
-    reconnect_callback.assert_called_once_with()
+        handler.assert_called_once_with()
+    reconnect_callback.assert_not_called()
 
     transport.connect()
     transport.disconnect()
 
     for handler in handlers:
-        assert handler.call_args_list == [
-            mock.call(recoverable=True),
-            mock.call(recoverable=False),
-        ]
+        assert handler.call_args_list == [mock.call(), mock.call()]
     connection_transport.close.assert_called_once_with()
-    reconnect_callback.assert_called_once_with()
+    reconnect_callback.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -241,7 +238,7 @@ async def test_explicit_disconnect_does_not_reconnect(gateway: Gateway) -> None:
     transport.disconnect()
     await asyncio.sleep(0)
 
-    handler.assert_called_once_with(recoverable=False)
+    handler.assert_called_once_with()
     assert transport.connect_task is None
 
 

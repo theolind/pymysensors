@@ -246,7 +246,7 @@ def test_config_words() -> None:
     "size,expected", [(1, 128), (128, 128), (129, 256), (256, 256)]
 )
 def test_image_padding(size: int, expected: int) -> None:
-    """Canonical images and legacy preparation never add an aligned page."""
+    """Canonical images and update_fw preparation never add an aligned page."""
     raw = bytes(index % 256 for index in range(size))
     image = FirmwareImage.from_bytes(raw, 42, 9)
     assert image.data == raw + b"\xff" * (expected - size)
@@ -693,7 +693,7 @@ async def test_cancel_busy_and_no_replay(
     ota_receive: Callable[[str], None],
     ota_writes: list[bytes],
 ) -> None:
-    """Clear cancellation without creating legacy resume or reboot jobs."""
+    """Clear cancellation without creating update_fw or reboot jobs."""
     task = await ota_arm()
     with pytest.raises(FirmwareUpdateBusy):
         await ota_gateway.install_firmware(32, IMAGE)
@@ -716,20 +716,20 @@ async def test_cancel_busy_and_no_replay(
 
 
 @pytest.mark.asyncio
-async def test_invalid_arguments_and_legacy_conflict(
+async def test_invalid_arguments_and_update_fw_conflict(
     ota_gateway: BaseAsyncGateway, ota_writes: list[bytes]
 ) -> None:
-    """Reject invalid inputs before reboot and isolate queued legacy updates."""
-    for node in (0, 255, -1, True, "31"):
+    """Reject invalid inputs before reboot and isolate queued update_fw targets."""
+    for node in (0, 255, -1, True, 31.5, "31"):
         with pytest.raises(ValueError):
             await ota_gateway.install_firmware(node, IMAGE)
-    for value in (0, -1, float("nan"), float("inf"), "1"):
+    for value in (0, -1, float("nan"), float("inf")):
         with pytest.raises(ValueError):
             await ota_gateway.install_firmware(31, IMAGE, timeout=value)
         with pytest.raises(ValueError):
             await ota_gateway.install_firmware(31, IMAGE, confirmation_timeout=value)
     with pytest.raises(ValueError):
-        await ota_gateway.install_firmware(31, b"bad")
+        await ota_gateway.install_firmware(31, FINAL_CONFIG, timeout=0.01)
     ota_gateway.tasks.ota.requested[31] = (42, 8)
     with pytest.raises(FirmwareUpdateBusy):
         await ota_gateway.install_firmware(31, IMAGE)
@@ -766,34 +766,43 @@ async def test_late_proof_cannot_bypass_deadline(
 
 
 @pytest.mark.asyncio
-async def test_legacy_import_race(
-    ota_gateway: BaseAsyncGateway, ota_writes: list[bytes]
+async def test_update_fw_import_race(
+    ota_gateway: BaseAsyncGateway, ota_start_install: InstallStarter
 ) -> None:
-    """A legacy file import reserves its operation before executor suspension."""
+    """Reserve the original update_fw targets until the file import returns."""
     entered, release = asyncio.Event(), asyncio.Event()
 
     async def importing(*_args: object, **_kwargs: object) -> None:
-        """Hold legacy work at the file-import suspension point."""
+        """Pause the file import while another node begins installation."""
         entered.set()
         await release.wait()
 
     loop = asyncio.get_running_loop()
     with mock.patch.object(loop, "run_in_executor", side_effect=importing):
-        legacy = asyncio.create_task(
-            ota_gateway.update_fw(31, 42, 9, fw_path="test.hex")
+        nodes = [31]
+        update = asyncio.create_task(
+            ota_gateway.update_fw(nodes, 42, 9, fw_path="test.hex")
         )
         try:
             await asyncio.wait_for(entered.wait(), 1)
+            nodes[:] = [32]
             with pytest.raises(FirmwareUpdateBusy):
                 await ota_gateway.install_firmware(31, IMAGE)
+            other = asyncio.create_task(ota_gateway.install_firmware(32, IMAGE))
+            await asyncio.sleep(0)
+            try:
+                assert not other.done()
+            finally:
+                other.cancel()
+                await asyncio.gather(other, return_exceptions=True)
         finally:
             release.set()
-            await legacy
-    assert not ota_writes
+            await update
+    assert not (await ota_start_install(ota_gateway)).done()
 
 
-def test_legacy_wrong_blocks() -> None:
-    """Reject cached-image selection and invalid block data in legacy OTA."""
+def test_update_fw_wrong_blocks() -> None:
+    """Reject cached-image selection and invalid block data in update_fw."""
     gateway = BaseSyncGateway(None, protocol_version="2.3")
     gateway.add_sensor(31)
     gateway.tasks.ota.make_update(31, 42, 9, b"x")
@@ -823,31 +832,70 @@ async def test_missing_config_without_presentation_command(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("phase", ["requested", "unstarted", "started"])
-async def test_other_node_legacy_reserves_gateway(phase: str) -> None:
-    """A native operation cannot interrupt legacy traffic on another node."""
-    gateway = BaseAsyncGateway(mock.Mock(), protocol_version="2.3")
+async def test_other_node_update_fw_during_install(
+    phase: str,
+    ota_gateway: BaseAsyncGateway,
+    ota_arm: InstallStarter,
+    ota_offer: Callable[[], None],
+    ota_transfer: Callable[[], None],
+) -> None:
+    """Serve the queued image and the explicit install independently."""
+    gateway = ota_gateway
     gateway.add_sensor(32)
     image = FirmwareImage.from_bytes(b"test", 42, 9)
     gateway.tasks.ota.make_update(32, 42, 9, image.data)
-    # Clear the legacy reboot flag through ordinary presentation so only
-    # the correct activity store can enforce the gateway reservation.
-    gateway.logic(line(17, "2.3.2", node=32, kind=0))
+    config = line(0, CURRENT_CONFIG.payload, node=32)
     if phase != "requested":
-        assert gateway.logic(line(0, words(42, 8, 8, 123, 3), node=32))
+        assert gateway.logic(config)
     if phase == "started":
         assert gateway.logic(line(2, words(42, 9, 0), node=32))
+    task = await ota_arm()
+    ota_offer()
+    if phase == "requested":
+        assert gateway.logic(config) == line(
+            1, words(*image.image_words).lower(), node=32
+        )
+    for index in range(image.blocks):
+        start = index * FIRMWARE_BLOCK_SIZE
+        reply = gateway.logic(line(2, words(42, 9, index), node=32))
+        assert reply == line(
+            3,
+            words(42, 9, index).lower()
+            + image.data[start : start + FIRMWARE_BLOCK_SIZE].hex(),
+            node=32,
+        )
+    final = words(*image.image_words, 3)
+    assert gateway.logic(line(0, final, node=32))
+    gateway.logic(line(17, "2.3.2", node=32, kind=0))
+    assert not gateway.tasks.ota.active
+    assert not task.done()
+    ota_transfer()
+    gateway.logic(line(0, FINAL_CONFIG.payload))
+    gateway.logic(line(17, "2.3.2", kind=0))
+    assert await task == FINAL_CONFIG
+
+
+@pytest.mark.asyncio
+async def test_update_fw_during_install(
+    ota_gateway: BaseAsyncGateway, ota_arm: InstallStarter, tmp_path: Path
+) -> None:
+    """Reject the entire batch if it targets the install in progress."""
+    ota_gateway.add_sensor(31)
+    ota_gateway.add_sensor(32)
+    path = tmp_path / "test.hex"
+    path.write_text(HEX_FILE_STR, encoding="ascii")
+    await ota_arm()
     with pytest.raises(FirmwareUpdateBusy):
-        await gateway.install_firmware(31, image)
-    gateway.tasks.transport.send.assert_not_called()
-    assert 32 in getattr(gateway.tasks.ota, phase)
-    if phase != "requested":
-        assert gateway.logic(line(2, words(42, 9, 1), node=32))
+        await ota_gateway.update_fw([32, 31], 42, 9, fw_path=path)
+    assert not ota_gateway.tasks.ota.requested
+    await ota_gateway.update_fw(32, 42, 9, fw_path=path)
+    assert ota_gateway.tasks.ota.requested == {32: (42, 9)}
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("gateway_type", [BaseSyncGateway, BaseAsyncGateway])
 @pytest.mark.parametrize("proof", [(0, 17, "2.3.2"), (3, 11, "app"), (3, 22, "1")])
-async def test_completed_legacy_releases_reservation(
+async def test_completed_update_fw_releases_reservation(
     gateway_type: type[BaseSyncGateway] | type[BaseAsyncGateway],
     proof: tuple[int, int, str],
 ) -> None:
@@ -889,15 +937,15 @@ async def test_completed_legacy_releases_reservation(
                 task.cancel()
                 with pytest.raises(asyncio.CancelledError):
                     await task
-    # An explicit legacy operation may still reuse the cached image.
+    # A later update_fw call may still reuse the cached image.
     ota.make_update(32, 42, 9)
     assert ota.active
     assert gateway.logic(line(0, words(42, 8, 8, 123, 3), node=32))
 
 
 @pytest.mark.parametrize("incomplete", [True, False])
-def test_legacy_requires_complete_matching_config(incomplete: bool) -> None:
-    """Incomplete coverage or a wrong final CRC cannot release a legacy update."""
+def test_update_fw_requires_complete_matching_config(incomplete: bool) -> None:
+    """Keep update_fw reserved after missing blocks or a wrong final CRC."""
     gateway = BaseSyncGateway(mock.Mock(), protocol_version="2.3")
     gateway.add_sensor(32)
     image = FirmwareImage.from_bytes(b"test", 42, 9)

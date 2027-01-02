@@ -4,6 +4,7 @@ import calendar
 import logging
 import time
 
+from . import BaseAsyncGateway
 from .const import SYSTEM_CHILD_ID
 from .util import Registry
 
@@ -122,14 +123,20 @@ def handle_internal(msg):
 @HANDLERS.register("stream")
 def handle_stream(msg):
     """Process a stream type message."""
-    if not msg.gateway.is_sensor(msg.node_id):
-        return None
     stream = msg.gateway.const.Stream(msg.sub_type)
+    # Async firmware handlers validate and alert even before presentation.
+    bootloader = isinstance(msg.gateway, BaseAsyncGateway) and stream in (
+        stream.ST_FIRMWARE_CONFIG_REQUEST,
+        stream.ST_FIRMWARE_REQUEST,
+    )
+    if not bootloader and not msg.gateway.is_sensor(msg.node_id):
+        return None
     handler = stream.get_handler(msg.gateway.handlers)
     if handler is None:
         return None
     resp = handler(msg)
-    msg.gateway.alert(msg)
+    if not bootloader:
+        msg.gateway.alert(msg)
     return resp
 
 

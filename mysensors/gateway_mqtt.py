@@ -23,6 +23,8 @@ def _is_firmware_stream(msg: Message, const: ModuleType) -> bool:
 class BaseMQTTGateway(Gateway):
     """MySensors MQTT client gateway."""
 
+    _subscribe_node_streams = True
+
     def __init__(self, **kwargs):
         """Set up MQTT client gateway."""
         super().__init__(**kwargs)
@@ -49,12 +51,11 @@ class BaseMQTTGateway(Gateway):
                 int(self.const.MessageType.req),
             )
         ]
-        topics.extend(
-            [
+        if self._subscribe_node_streams:
+            topics.extend(
                 f"/{sensor.sensor_id}/+/{int(self.const.MessageType.stream)}/+/+"
                 for sensor in self.sensors.values()
-            ]
-        )
+            )
         self.tasks.transport.handle_subscription(topics)
 
     def _handle_presentation(self, msg):
@@ -70,7 +71,8 @@ class BaseMQTTGateway(Gateway):
                 int(self.const.MessageType.req),
             )
         ]
-        topics.append(f"/{msg.node_id}/+/{int(self.const.MessageType.stream)}/+/+")
+        if self._subscribe_node_streams:
+            topics.append(f"/{msg.node_id}/+/{int(self.const.MessageType.stream)}/+/+")
         self.tasks.transport.handle_subscription(topics)
 
     def handle_cached_message(self, data: str) -> str | None:
@@ -151,6 +153,8 @@ class MQTTGateway(BaseSyncGateway, BaseMQTTGateway):
 class AsyncMQTTGateway(BaseAsyncGateway, BaseMQTTGateway):
     """MySensors async MQTT client gateway."""
 
+    _subscribe_node_streams = False
+
     def __init__(
         self,
         pub_callback,
@@ -172,7 +176,7 @@ class AsyncMQTTGateway(BaseAsyncGateway, BaseMQTTGateway):
         super().__init__(transport, **kwargs)
 
     def init_topics(self) -> None:
-        """Subscribe to firmware announcements before a node presents itself."""
+        """Subscribe once to system-child streams, even before presentation."""
         super().init_topics()
         stream = int(self.const.MessageType.stream)
         self.tasks.transport.handle_subscription(f"/+/{SYSTEM_CHILD_ID}/{stream}/+/+")
@@ -232,12 +236,16 @@ class MQTTTransport(Transport):
                 _LOGGER.exception("Subscribe to %s failed: %s", topic, exception)
 
     def recv(
-        self, topic: str, payload: object, qos: int | None, retain: bool | None = None
+        self,
+        topic: str,
+        payload: object,
+        qos: int | None,
+        retain: bool | int | None = None,
     ) -> None:
         """Receive a MQTT message.
 
         Call this method when a message is received from the MQTT broker.
-        Pass the broker retain flag; firmware updates require an explicit False.
+        Pass the broker retain flag. False or 0 identifies a live message.
         """
         data = self.gateway.parse_mqtt_to_message(topic, payload, qos)
         if data is None:
@@ -245,7 +253,7 @@ class MQTTTransport(Transport):
         _LOGGER.debug("Receiving %s", data)
         dispatch = (
             self.gateway.logic
-            if retain is False
+            if retain is not None and not retain
             else self.gateway.handle_cached_message
         )
         self.gateway.tasks.add_job(dispatch, data)

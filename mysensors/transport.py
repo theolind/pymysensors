@@ -6,10 +6,12 @@ import asyncio
 from collections.abc import Callable
 import logging
 import threading
+from typing import TYPE_CHECKING
 
 import serial.threaded
 
-from . import Gateway
+if TYPE_CHECKING:
+    from . import Gateway
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -169,7 +171,8 @@ class BaseMySensorsProtocol(serial.threaded.LineReader):
         """Call connection lost callbacks."""
         reconnect = self._reconnect_on_close
         if reconnect is None:
-            reconnect = self.gateway.notify_connection_lost() or bool(exc)
+            self.gateway.notify_connection_lost()
+            reconnect = bool(exc) or self.gateway.needs_reconnect
         if self.gateway.on_conn_lost is not None:
             self.gateway.on_conn_lost(self.gateway, exc)
         if exc:

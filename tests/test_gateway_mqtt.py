@@ -6,6 +6,7 @@ import logging
 import time
 from unittest import mock
 
+from paho.mqtt.client import topic_matches_sub
 import pytest
 import pytest_asyncio
 
@@ -265,9 +266,40 @@ def mqtt_event() -> mock.Mock:
     return mock.Mock()
 
 
+@pytest.mark.parametrize("state", ["unpresented", "persisted", "presented"])
+def test_async_mqtt_stream_delivery_once(
+    state: str, mock_pub: mock.Mock, mock_sub: mock.Mock
+) -> None:
+    """Use a single stream callback through startup and child presentation."""
+    gateway = AsyncMQTTGateway(
+        mock_pub, mock_sub, persistence=True, protocol_version="2.3"
+    )
+    if state == "persisted":
+        sensor = get_sensor(31, gateway)
+        sensor.add_child_sensor(1, gateway.const.Presentation.S_HUM)
+    gateway.init_topics()
+    if state == "presented":
+        gateway.logic("31;255;0;0;17;2.3.2")
+        for child_id in (1, 1, 2):
+            gateway.logic(f"31;{child_id};0;0;7;Humidity sensor")
+
+    topic = "/31/255/4/0/0"
+    callbacks = [
+        callback
+        for subscription, callback, _ in (call.args for call in mock_sub.call_args_list)
+        if topic_matches_sub(subscription, topic)
+    ]
+    assert callbacks == [gateway.tasks.transport.recv]
+    callbacks[0](topic, words(42, 8, 8, 1, 3), 0, False)
+    mock_pub.assert_called_once_with(
+        "/31/255/4/0/1", words(42, 8, 8, 1).lower(), 0, False
+    )
+
+
 @pytest.mark.asyncio
+@pytest.mark.parametrize("live_retain", [False, 0])
 async def test_mqtt_pipeline_nonretained(
-    async_mqtt: tuple[AsyncMQTTGateway, mock.Mock, mock.Mock],
+    async_mqtt: tuple[AsyncMQTTGateway, mock.Mock, mock.Mock], live_retain: bool | int
 ) -> None:
     """Subscribe before presentation and send OTA replies without retention."""
     gateway, publish, subscribe = async_mqtt
@@ -278,12 +310,13 @@ async def test_mqtt_pipeline_nonretained(
     await asyncio.sleep(0)
     try:
         publish.assert_called_with("/31/255/3/0/13", "", 0, False)
-        receive("/31/255/4/0/0", words(42, 8, 8, 1, 3), 0, False)
+        receive("/31/255/4/0/0", words(42, 8, 8, 1, 3), 0, live_retain)
+        assert publish.call_count == 2
         for index in range(image.blocks):
-            receive("/31/255/4/0/2", words(42, 9, index), 0, False)
-        receive("/31/255/4/0/0", words(*image.image_words, 3), 0, False)
+            receive("/31/255/4/0/2", words(42, 9, index), 0, live_retain)
+        receive("/31/255/4/0/0", words(*image.image_words, 3), 0, live_retain)
         assert not task.done()
-        receive("/31/255/0/0/17", "2.3.2", 0, False)
+        receive("/31/255/0/0/17", "2.3.2", 0, live_retain)
         assert (await task).image_words == image.image_words
         assert all(call.args[-1] is False for call in publish.call_args_list)
     finally:
@@ -292,7 +325,7 @@ async def test_mqtt_pipeline_nonretained(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("provenance", [None, True])
+@pytest.mark.parametrize("provenance", [None, True, 1])
 @pytest.mark.parametrize(
     "topic,payload",
     [
@@ -305,11 +338,11 @@ async def test_mqtt_pipeline_nonretained(
 async def test_mqtt_requires_explicit_freshness(
     async_mqtt: tuple[AsyncMQTTGateway, mock.Mock, mock.Mock],
     mqtt_event: mock.Mock,
-    provenance: bool | None,
+    provenance: bool | int | None,
     topic: str,
     payload: str,
 ) -> None:
-    """Only explicit non-retained messages may advance a native MQTT session."""
+    """Only explicit non-retained messages may advance install_firmware over MQTT."""
     gateway, publish, subscribe = async_mqtt
     receive = subscribe.call_args_list[0].args[1]
     image = FirmwareImage.from_bytes(b"test", 42, 9)
@@ -384,7 +417,7 @@ def test_cli_preserves_broker_retain() -> None:
 
 @pytest.mark.parametrize("gateway_type", [MQTTGateway, AsyncMQTTGateway])
 @pytest.mark.parametrize("retain", [True, None])
-def test_legacy_mqtt_requires_explicit_freshness(
+def test_update_fw_mqtt_requires_explicit_freshness(
     gateway_type: type[MQTTGateway] | type[AsyncMQTTGateway], retain: bool | None
 ) -> None:
     """The broker's cached firmware config or app traffic cannot release ownership."""

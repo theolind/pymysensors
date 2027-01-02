@@ -4,7 +4,6 @@ from collections.abc import Callable, Mapping
 import logging
 from os import PathLike
 from pathlib import Path
-from typing import Protocol
 
 import voluptuous as vol
 from awesomeversion import AwesomeVersion
@@ -21,12 +20,7 @@ _LOGGER = logging.getLogger(__name__)
 __version__ = (Path(__file__).parent / "VERSION").read_text(encoding="utf-8").strip()
 
 
-class _ConnectionLostHandler(Protocol):  # pylint: disable=too-few-public-methods
-    """Report a connection loss and optionally request a reconnect."""
-
-    def __call__(self, *, recoverable: bool) -> bool | None:
-        """Handle the loss using the transport's recovery policy."""
-        ...
+ConnectionLostHandler = Callable[[], None]
 
 
 class Gateway:
@@ -46,7 +40,7 @@ class Gateway:
         self.can_log = False
         self.on_conn_made = None
         self.on_conn_lost = None
-        self._connection_lost_handlers: list[_ConnectionLostHandler] = []
+        self._connection_lost_handlers: list[ConnectionLostHandler] = []
         self.protocol_version = protocol_version
         self.sensors = {}
         self.tasks = None
@@ -87,24 +81,33 @@ class Gateway:
         return handler(msg)
 
     def _handle_live_message(self, msg: Message) -> Message | None:
-        if self.tasks is None:
-            return self._handle_message(msg)
-        return self.tasks.ota.handle_message(msg, self._handle_message)
+        # A presentation callback can queue a new reboot for this node.
+        if (
+            msg.type == self.const.MessageType.presentation
+            and msg.child_id == SYSTEM_CHILD_ID
+            and msg.node_id in self.sensors
+        ):
+            self.sensors[msg.node_id].reboot = False
+        reply = self._handle_message(msg)
+        if self.tasks is None or msg.type == self.const.MessageType.stream:
+            return reply
+        return self.tasks.ota.after_dispatch(msg, reply)
 
-    def add_connection_lost_handler(self, handler: _ConnectionLostHandler) -> None:
-        """Register a handler called with the recoverable keyword argument.
-
-        A truthy return value requests reconnect after a clean connection loss.
-        """
+    def add_connection_lost_handler(self, handler: ConnectionLostHandler) -> None:
+        """Register a notification callback for connection loss."""
         self._connection_lost_handlers.append(handler)
 
-    def notify_connection_lost(self, *, recoverable: bool = True) -> bool:
-        """Notify all registered handlers and return whether to reconnect."""
-        reconnect = False
+    def notify_connection_lost(
+        self, *, recoverable: bool = True  # pylint: disable=unused-argument
+    ) -> None:
+        """Notify listeners when the gateway loses its connection."""
         for handler in self._connection_lost_handlers:
-            if handler(recoverable=recoverable):
-                reconnect = True
-        return recoverable and reconnect
+            handler()
+
+    @property
+    def needs_reconnect(self) -> bool:
+        """Return whether a clean connection loss requires reconnection."""
+        return False
 
     def alert(self, msg):
         """Tell anyone who wants to know that a sensor was updated."""
@@ -198,7 +201,7 @@ class Gateway:
     def _can_request_presentation(
         self, sensorid: int  # pylint: disable=unused-argument
     ) -> bool:
-        """Allow normal discovery except while a native target is installing."""
+        """Allow normal discovery except during install_firmware for this node."""
         return True
 
     def _route_message(self, msg):
@@ -304,7 +307,22 @@ class BaseAsyncGateway(Gateway):
             self.sensors,
             transport,
         )
-        self.add_connection_lost_handler(self.tasks.ota.connection_lost)
+        self.const.Stream.ST_FIRMWARE_CONFIG_REQUEST.set_handler(
+            self.handlers, self.tasks.ota.handle_firmware_config
+        )
+        self.const.Stream.ST_FIRMWARE_REQUEST.set_handler(
+            self.handlers, self.tasks.ota.handle_firmware_request
+        )
+
+    def notify_connection_lost(self, *, recoverable: bool = True) -> None:
+        """Update the session before notifying connection loss listeners."""
+        self.tasks.ota.connection_lost(recoverable=recoverable)
+        super().notify_connection_lost(recoverable=recoverable)
+
+    @property
+    def needs_reconnect(self) -> bool:
+        """Keep the connection available during a firmware reboot."""
+        return self.tasks.ota.needs_reconnect
 
     @property
     def firmware_configs(self) -> Mapping[int, FirmwareConfig]:
@@ -325,6 +343,7 @@ class BaseAsyncGateway(Gateway):
     ) -> FirmwareConfig:
         """Install one image; return only after config and fresh application proof.
 
+        The node must be awake to receive the immediate reboot command.
         Timeout is transfer inactivity. The whole transfer is bounded by the
         smaller of one timeout per block plus config and one hour. Confirmation
         has a separate fixed deadline, starting when all blocks have been served.
@@ -360,4 +379,4 @@ class BaseAsyncGateway(Gateway):
         fw_path: str | PathLike[str] | None = None,
     ) -> None:
         """Update firmware of all node_ids in nids."""
-        await self.tasks.ota.update_fw(nids, fw_type, fw_ver, fw_path=fw_path)
+        await self.tasks.update_fw(nids, fw_type, fw_ver, fw_path=fw_path)

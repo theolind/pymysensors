@@ -155,9 +155,12 @@ The MQTT gateway requires MySensors serial API v2.0 or greater and the MQTT clie
 
 ### Over the air (OTA) firmware updates
 
-Async gateways expose a native install session for one target at a time. Import
-`.bin`, `.hex` or `.ihex` files with `FirmwareImage.from_file`; this is synchronous
-file I/O, so use an executor from an async application:
+Async gateways support one `install_firmware` session at a time. **Keep the node
+awake** when starting the install. The gateway sends the reboot immediately.
+For a sleeping node, use `update_fw` to queue the reboot for a wake window.
+
+`FirmwareImage.from_file` reads `.bin`, `.hex` and `.ihex` files synchronously.
+Use `asyncio.to_thread` to keep the event loop responsive.
 
 ```py
 import asyncio
@@ -184,10 +187,14 @@ async def install():
 asyncio.run(install())
 ```
 
-The node may still be in its bootloader and need not have presented application
-sensors. `gateway.firmware_configs` maps node IDs to immutable `FirmwareConfig`
-announcements (type, version, block count, CRC and bootloader version); validated
-config requests also invoke the existing event callback before presentation.
+Async gateways handle valid firmware configuration requests even before a node
+presents its sensors. Without a pending update, the gateway replies with the
+current image configuration so the bootloader can start the application.
+The event callback can therefore receive a node ID that is absent from
+`gateway.sensors`. Look up `gateway.firmware_configs[msg.node_id]` for its
+firmware type, version, block count, CRC and bootloader version. Sync gateways
+serve queued updates for presented nodes and skip this discovery step.
+
 Images are padded with `FF` to the next 128-byte boundary, without an extra page
 for already aligned images. IntelHEX addresses start at zero, with gaps filled
 with `FF`. Empty, malformed or oversized imports raise `ValueError`.
@@ -211,17 +218,24 @@ running image or timeout ends the session. No session is persisted or replayed,
 and no reboot is automatically retried. An identical initial config can receive
 the same offer again before any block is served; this does not extend either
 transfer deadline. A stale or changed config after blocks start fails the install.
+
 MQTT publishes reboots and firmware messages without retention. MQTT adapters
 must pass the broker's retain flag to the registered receive callback as its
 fourth argument, `callback(message.topic, payload, message.qos, message.retain)`.
 Retained messages and messages with an unknown retain flag can still update
 sensor state. Firmware offers, block requests, and confirmation evidence require
-an explicit `retain=False`.
+a live flag (`False` or `0`). This also applies to the reboot triggered by
+`update_fw`. Adapters that pass only three arguments must add the retain flag
+to use either update API.
 
-`FirmwareUpdateBusy` is raised if an explicit install is active or a node on the
-same gateway already has an update queued through `update_fw`. The
-`update_fw` reservation ends once every block has been served and the node reports
-the matching configuration followed by fresh application activity. The image
+A second `install_firmware` call raises `FirmwareUpdateBusy` while a session is
+active. `update_fw` and `install_firmware` can run on different nodes. If both
+target the same node, the second call raises `FirmwareUpdateBusy` before
+sending a reboot or queuing any part of a batch. This includes the time spent
+reading the image for `update_fw`.
+
+The `update_fw` reservation ends once every block has been served and the node
+reports the matching configuration followed by fresh application activity. The image
 remains cached for later calls to `update_fw`. Both `FirmwareUpdateBusy` and
 `FirmwareUpdateTimeout` inherit from `FirmwareUpdateError`.
 

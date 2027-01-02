@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import binascii
-from collections.abc import Callable, Mapping
+from collections import Counter
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 import logging
 from io import StringIO
@@ -208,7 +210,7 @@ class FirmwareUpdateError(RuntimeError):
 
 
 class FirmwareUpdateBusy(FirmwareUpdateError):
-    """A gateway already has an active or conflicting legacy install."""
+    """An install_firmware session or update_fw operation owns the target."""
 
 
 class FirmwareUpdateTimeout(FirmwareUpdateError):
@@ -468,22 +470,12 @@ class OTAFirmware:
 
     @property
     def active(self) -> bool:
-        """Return whether a legacy install is queued or awaiting completion proof."""
+        """Return whether update_fw is queued or awaiting confirmation."""
         return bool(self.requested or self.unstarted or self.started)
 
-    def handle_message(
-        self, msg: Message, dispatch: Callable[[Message], Message | None]
-    ) -> Message | None:
-        """Dispatch a live message and advance any queued firmware update."""
+    def after_dispatch(self, msg: Message, reply: Message | None) -> Message | None:
+        """Advance update_fw only after a live message has been handled."""
         sensor = self._sensors.get(msg.node_id)
-        if (
-            sensor is not None
-            and msg.type == self._const.MessageType.presentation
-            and msg.child_id == SYSTEM_CHILD_ID
-        ):
-            sensor.reboot = False
-
-        reply = dispatch(msg)
         self.application(msg)
 
         if (
@@ -503,7 +495,7 @@ class OTAFirmware:
         return reply
 
     def application(self, msg: Message) -> None:
-        """Release a completed legacy install after fresh application evidence."""
+        """Release a completed update_fw operation after fresh application evidence."""
         if msg.node_id not in self._confirmed or not _application_evidence(msg):
             return
         for store in self.requested, self.unstarted, self.started, self._served:
@@ -693,7 +685,7 @@ class AsyncOTAFirmware(OTAFirmware):
         super().__init__(sensors, const)
         self._firmware_configs: dict[int, FirmwareConfig] = {}
         self._session: _FirmwareSession | None = None
-        self._legacy_firmware_imports = 0
+        self._imports: Counter[int] = Counter()
 
     @property
     def firmware_configs(self) -> Mapping[int, FirmwareConfig]:
@@ -705,20 +697,30 @@ class AsyncOTAFirmware(OTAFirmware):
         session = self._session
         return session is None or session.node_id != sensorid
 
-    def connection_lost(self, *, recoverable: bool) -> bool:
-        """End interrupted transfers and tolerate expected reboot disconnects."""
+    @property
+    def needs_reconnect(self) -> bool:
+        """Keep the gateway connected while the target reboots."""
         session = self._session
-        if session is not None and (
-            not recoverable or not session.can_survive_disconnect()
-        ):
-            session.fail(FirmwareUpdateError("Gateway disconnected"))
-            self._session = None
-            return False
-        return session is not None and session.pending
+        return (
+            session is not None and session.pending and session.can_survive_disconnect()
+        )
 
-    def _handle_firmware_config(
-        self, msg: Message, session: _FirmwareSession | None
-    ) -> Message | None:
+    def connection_lost(self, *, recoverable: bool) -> None:
+        """End interrupted transfers and tolerate expected reboot disconnects."""
+        if self._session is not None and not (recoverable and self.needs_reconnect):
+            self._session.fail(FirmwareUpdateError("Gateway disconnected"))
+            self._session = None
+
+    def _has_update(self, node_id: int) -> bool:
+        return any(
+            node_id in store for store in (self.requested, self.unstarted, self.started)
+        )
+
+    def handle_firmware_config(self, msg: Message) -> Message | None:
+        """Discover bootloaders and respond with the target node's image."""
+        if msg.ack or not 1 <= msg.node_id <= self._const.MAX_NODE_ID:
+            return None
+        session = self._session
         try:
             config = FirmwareConfig.from_payload(msg.payload)
         except ValueError:
@@ -728,14 +730,7 @@ class AsyncOTAFirmware(OTAFirmware):
         self._firmware_configs[msg.node_id] = config
         if session is not None and msg.node_id == session.node_id:
             reply = session.config(msg, config)
-        elif session is None and any(
-            msg.node_id in store
-            for store in (
-                self.requested,
-                self.unstarted,
-                self.started,
-            )
-        ):
+        elif self._has_update(msg.node_id):
             reply = self.respond_fw_config(msg)
         else:
             # Acknowledge the running config so AVR bootloaders can boot.
@@ -746,32 +741,36 @@ class AsyncOTAFirmware(OTAFirmware):
         msg.gateway.alert(msg)
         return reply
 
-    def handle_message(
-        self, msg: Message, dispatch: Callable[[Message], Message | None]
-    ) -> Message | None:
-        """Handle firmware requests even from nodes still in the bootloader."""
-        stream = self._const.Stream
-        if msg.type != self._const.MessageType.stream or msg.sub_type not in (
-            stream.ST_FIRMWARE_CONFIG_REQUEST,
-            stream.ST_FIRMWARE_REQUEST,
-        ):
-            reply = super().handle_message(msg, dispatch)
-            if self._session is not None and (probe := self._session.application(msg)):
-                msg.gateway.send(probe.encode())
-            return reply
-        session = self._session
+    def handle_firmware_request(self, msg: Message) -> Message | None:
+        """Serve the matching install_firmware or update_fw block."""
         if msg.ack or not 1 <= msg.node_id <= self._const.MAX_NODE_ID:
             return None
-        if msg.sub_type == stream.ST_FIRMWARE_CONFIG_REQUEST:
-            return self._handle_firmware_config(msg, session)
-        if session is not None:
-            reply = session.block(msg) if msg.node_id == session.node_id else None
+        session = self._session
+        if session is not None and msg.node_id == session.node_id:
+            reply = session.block(msg)
         else:
-            # Ignore unarmed block requests; don't request app presentation.
             reply = self.respond_fw(msg)
         if reply is not None:
             msg.gateway.alert(msg)
         return reply
+
+    def application(self, msg: Message) -> None:
+        """Check live application evidence after normal dispatch."""
+        super().application(msg)
+        if self._session is not None and (probe := self._session.application(msg)):
+            msg.gateway.send(probe.encode())
+
+    @contextmanager
+    def reserve_update(self, nodes: list[int]) -> Iterator[None]:
+        """Reserve only update_fw targets while the task reads the image."""
+        if self._session is not None and self._session.node_id in nodes:
+            raise FirmwareUpdateBusy("install_firmware is active for this node")
+        imports = Counter(nodes)
+        self._imports += imports
+        try:
+            yield
+        finally:
+            self._imports -= imports
 
     async def install_firmware(
         self,
@@ -783,31 +782,28 @@ class AsyncOTAFirmware(OTAFirmware):
         timeout: float,
         confirmation_timeout: float,
     ) -> FirmwareConfig:
-        """Reserve the gateway, send a reboot and await installation proof."""
-        if (
-            not isinstance(node_id, int)
-            or isinstance(node_id, bool)
-            or not 1 <= node_id <= self._const.MAX_NODE_ID
-        ):
+        """Reserve the target, send a reboot and await installation proof."""
+        # Encoding casts to int, so a fractional ID could reboot the wrong node.
+        _uint16(node_id)
+        if not 1 <= node_id <= self._const.MAX_NODE_ID:
             raise ValueError("Invalid firmware target node")
+        # A FirmwareConfig has block metadata but no image to serve after reboot.
         if not isinstance(image, FirmwareImage):
             raise ValueError("image must be a FirmwareImage")
         if any(
-            not isinstance(value, (int, float))
-            or not math.isfinite(value)
-            or value <= 0
+            not math.isfinite(value) or value <= 0
             for value in (timeout, confirmation_timeout)
         ):
             raise ValueError("Firmware timeouts must be positive finite seconds")
-        if progress_callback is not None and not callable(progress_callback):
-            raise ValueError("progress_callback must be callable")
+        if self._session is not None:
+            raise FirmwareUpdateBusy("An install_firmware session is already active")
+        sensor = self._sensors.get(node_id)
         if (
-            self._session is not None
-            or self._legacy_firmware_imports
-            or self.active
-            or any(sensor.reboot for sensor in self._sensors.values())
+            node_id in self._imports
+            or self._has_update(node_id)
+            or (sensor and sensor.reboot)
         ):
-            raise FirmwareUpdateBusy("Gateway has an active or legacy firmware install")
+            raise FirmwareUpdateBusy("This node has a pending update_fw or reboot")
         session = _FirmwareSession(
             node_id, image, progress_callback, timeout, confirmation_timeout
         )
@@ -817,25 +813,3 @@ class AsyncOTAFirmware(OTAFirmware):
         finally:
             if self._session is session:
                 self._session = None
-
-    async def update_fw(
-        self,
-        nids: int | list[int],
-        fw_type: int | str,
-        fw_ver: int | str,
-        fw_path: str | os.PathLike[str] | None = None,
-    ) -> None:
-        """Queue a firmware update without overlapping an explicit install."""
-        if self._session is not None:
-            raise FirmwareUpdateBusy("Gateway has an active native firmware install")
-        self._legacy_firmware_imports += 1
-        try:
-            fw_bin = None
-            if fw_path:
-                loop = asyncio.get_running_loop()
-                fw_bin = await loop.run_in_executor(None, load_fw, fw_path)
-                if not fw_bin:
-                    return
-            self.make_update(nids, fw_type, fw_ver, fw_bin)
-        finally:
-            self._legacy_firmware_imports -= 1
